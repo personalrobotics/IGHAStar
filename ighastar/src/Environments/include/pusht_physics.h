@@ -194,13 +194,22 @@ inline void control_step(World &w, cpFloat ax, cpFloat ay, int n_substeps,
 // If out_pen_increase != nullptr, writes how much deeper contacts got vs a
 // one-step baseline after load (px). Soft contacts often already overlap a few
 // px at rest; we only reject edges that *deepen* penetration.
+inline World &thread_world() {
+  thread_local World w{};
+  return w;
+}
+
+// The world is thread_local and has no destructor. A worker that exits without this
+// leaks the space it built.
+inline void release_thread_world() { destroy_world(thread_world()); }
+
 inline void step_from_snapshot(const float *state_in, float ax, float ay,
                                float *state_out, int n_substeps = kDefaultSubsteps,
                                float *intermediates = nullptr,
                                cpFloat max_agent_vel = 0.0,
                                float *out_pen_increase = nullptr,
                                cpFloat shape_friction = 1.0) {
-  thread_local World w{};
+  World &w = thread_world();
   load_snapshot(w, state_in, shape_friction);
   // Re-bind handler userData after remake (World address is stable: thread_local).
   install_pen_handler(w);
