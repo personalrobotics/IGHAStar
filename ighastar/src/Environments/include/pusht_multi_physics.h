@@ -47,11 +47,8 @@ constexpr float kBoxLo = 5.f;
 constexpr float kBoxHi = 506.f;
 // The pusher has mass and is driven through a force-capped joint, so it stalls when it jams a T against a wall
 // instead of pushing it through (a kinematic pusher has infinite force).
-constexpr cpFloat kAgentMass = 1.0;  // the T's mass
-inline cpFloat &pusher_force_cap() {  // pusht_multi.h sets it from max_agent_force
-  static cpFloat cap = INFINITY;
-  return cap;
-}
+constexpr cpFloat kAgentMass = 1.0;  // the T's mass. The joint's cap is each environment's max_agent_force,
+                                     // passed down through step_from_snapshot (no shared state between planners).
 
 // One interior segment. Endpoints are pixels, same frame as the tee pose.
 struct WallSpec {
@@ -165,7 +162,7 @@ inline void add_cut_wall(World &w, WallSpec spec) {
 
 // include_right_wall false: gap at x=506 (clear). true: closed box (rearrange).
 inline World make_world(const WallSpec *walls, int n_walls,
-                        bool include_right_wall = false) {
+                        bool include_right_wall = false, cpFloat pusher_force_cap = INFINITY) {
   World w;
   w.space = cpSpaceNew();
   cpSpaceSetGravity(w.space, cpvzero);
@@ -203,7 +200,7 @@ inline World make_world(const WallSpec *walls, int n_walls,
     w.control[i] = cpBodyNewKinematic();
     cpSpaceAddBody(w.space, w.control[i]);
     w.drive[i] = cpPivotJointNew2(w.control[i], w.agent[i], cpvzero, cpvzero);
-    cpConstraintSetMaxForce(w.drive[i], pusher_force_cap());
+    cpConstraintSetMaxForce(w.drive[i], pusher_force_cap);
     cpSpaceAddConstraint(w.space, w.drive[i]);
     w.agent_shape[i] = cpCircleShapeNew(w.agent[i], kAgentRadius, cpvzero);
     cpShapeSetFriction(w.agent_shape[i], kShapeFriction);
@@ -250,9 +247,9 @@ inline void destroy_world(World &w) {
 }
 
 inline void remake_world(World &w, const WallSpec *walls, int n_walls,
-                         bool include_right_wall = false) {
+                         bool include_right_wall = false, cpFloat pusher_force_cap = INFINITY) {
   destroy_world(w);
-  w = make_world(walls, n_walls, include_right_wall);
+  w = make_world(walls, n_walls, include_right_wall, pusher_force_cap);
 }
 
 inline void zero_accums(cpBody *body) {
@@ -260,9 +257,11 @@ inline void zero_accums(cpBody *body) {
   cpBodySetTorque(body, 0.0);
 }
 
+// pusher_force_cap only matters to a world that is stepped (step_from_snapshot passes the environment's).
 inline void load_snapshot(World &w, const float *s, const WallSpec *walls,
-                          int n_walls, bool include_right_wall = false) {
-  remake_world(w, walls, n_walls, include_right_wall);
+                          int n_walls, bool include_right_wall = false,
+                          cpFloat pusher_force_cap = INFINITY) {
+  remake_world(w, walls, n_walls, include_right_wall, pusher_force_cap);
   install_handlers(w);
   for (int i = 0; i < kNumAgents; i++) {
     const int p = agent_pose(i);
@@ -578,11 +577,12 @@ inline bool agents_unresolved(World &w) {
 
 inline void step_from_snapshot(const float *state_in, const float *target,
                                float *state_out, int n_substeps, float *intermediates,
-                               cpFloat max_agent_vel, float *out_pen_increase,
-                               float *out_peak_force, const WallSpec *walls,
-                               int n_walls, bool include_right_wall = false) {
+                               cpFloat max_agent_vel, cpFloat max_agent_force,
+                               float *out_pen_increase, float *out_peak_force,
+                               const WallSpec *walls, int n_walls,
+                               bool include_right_wall = false) {
   thread_local World w{};
-  load_snapshot(w, state_in, walls, n_walls, include_right_wall);
+  load_snapshot(w, state_in, walls, n_walls, include_right_wall, max_agent_force);
   for (int i = 0; i < kNumAgents; i++) {
     clamp_body_speed(w.agent[i], max_agent_vel);
     clamp_body_speed(w.control[i], max_agent_vel);
@@ -593,7 +593,7 @@ inline void step_from_snapshot(const float *state_in, const float *target,
   cpSpaceStep(w.space, kDt);
   const cpFloat pen0 = w.max_penetration;
 
-  load_snapshot(w, state_in, walls, n_walls, include_right_wall);
+  load_snapshot(w, state_in, walls, n_walls, include_right_wall, max_agent_force);
   for (int i = 0; i < kNumAgents; i++) {
     clamp_body_speed(w.agent[i], max_agent_vel);
     clamp_body_speed(w.control[i], max_agent_vel);

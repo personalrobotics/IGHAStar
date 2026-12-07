@@ -111,7 +111,7 @@ class Environment {
   float epsilon[n_dims];
   float workspace_lo, workspace_hi, agent_x_hi;
   float exit_x0, exit_x1, exit_y0, exit_y1;
-  float max_agent_force;
+  float max_agent_force = INFINITY;  // node_info max_agent_force: the cap of the joint that drives each pusher
   // Active interior walls for the search. A batch validity call also keeps
   // the raw rows so each state can use its own maze.
   pusht_multi_physics::WallSpec walls_[pusht_multi_physics::kMaxWalls];
@@ -186,7 +186,6 @@ public:
       min_agent_sep = node_info["min_agent_separation"].cast<float>();
     if (node_info.contains("max_agent_force"))
       max_agent_force = node_info["max_agent_force"].cast<float>();
-    pusht_multi_physics::pusher_force_cap() = max_agent_force;  // the cap of the joint that drives the pusher
     if (node_info.contains("objective")) {
       rearrange = node_info["objective"].cast<std::string>() == "rearrange";
     }
@@ -520,7 +519,7 @@ public:
             pusht_multi_physics::step_from_snapshot(
                 states + static_cast<size_t>(meet) * n_dims,
                 controls + static_cast<size_t>(s) * ctrl_stride, out, n_substeps,
-                inter.data(), max_agent_vel, &pen_inc, &peak_force, walls_,
+                inter.data(), max_agent_vel, max_agent_force, &pen_inc, &peak_force, walls_,
                 n_walls_, close_right);
             ok[s] = rollout_valid(out, inter.data(), pen_inc, peak_force) ? 1 : 0;
           }
@@ -554,7 +553,7 @@ public:
     float peak_force = 0.f;
     pusht_multi_physics::step_from_snapshot(
         origin->pose, controls.data(), final_pose, n_substeps, inter.data(),
-        max_agent_vel, &pen_inc, &peak_force, walls_, n_walls_, close_right);
+        max_agent_vel, max_agent_force, &pen_inc, &peak_force, walls_, n_walls_, close_right);
     if (!rollout_valid(final_pose, inter.data(), pen_inc, peak_force) ||
         !near_meet_.within_tolerance(final_pose, target->pose,
                                     mpc_solve_tolerance)) {
@@ -589,10 +588,11 @@ public:
 
   // Body xy plus a small angle term (40 px per radian), same scale single-T used.
   // Without the angle term the search sits near the goal pose and misses epsilon.
-  // One T: the tree labeler's bound (pusht_goal::rearrange_bound, to the cell centre): approach time plus the
-  // larger of translation and rotation time. Several T: the sum below.
+  // One pusher and one T (pusht_goal's state layout: the pusher at 0-1, the T at 2-4, its velocity at 7-9): the
+  // tree labeler's bound (pusht_goal::rearrange_bound, to the cell centre): approach time plus the larger of
+  // translation and rotation time. Other layouts (several pushers or T): the indexed sum below.
   float h_rearrange(const float *pose, const float *goal) const {
-    if constexpr (kNumTees == 1)
+    if constexpr (kNumAgents == 1 && kNumTees == 1)
       return pusht_goal::rearrange_bound(pose, goal, epsilon, max_agent_vel, false);
     else
       return h_rearrange_sum(pose, goal);
@@ -855,7 +855,7 @@ public:
       float *inter = &intermediates[i * timesteps * n_dims];
       pusht_multi_physics::step_from_snapshot(
           node->pose, &actions[i * n_cont], out, n_substeps, inter,
-          max_agent_vel, &pen_inc, &peak_force, walls_, n_walls_, close_right);
+          max_agent_vel, max_agent_force, &pen_inc, &peak_force, walls_, n_walls_, close_right);
       memcpy(&next_states[i * n_dims], out, n_dims * sizeof(float));
       valid[i] = rollout_valid(out, inter, pen_inc, peak_force) ? 1 : 0;
     }
@@ -903,7 +903,8 @@ public:
 #define IGHASTAR_HAS_PUSHT_MULTI_STEP
 inline torch::Tensor pusht_multi_step(torch::Tensor state, torch::Tensor world,
                                       torch::Tensor target, int n_substeps,
-                                      bool close_right, double max_agent_vel) {
+                                      bool close_right, double max_agent_vel,
+                                      double max_agent_force) {
   auto s = state.to(torch::kCPU).to(torch::kFloat32).contiguous().view({-1});
   if (s.size(0) < pusht_multi_physics::kStateDim)
     throw std::runtime_error("pusht_multi_step: state is short");
@@ -931,7 +932,7 @@ inline torch::Tensor pusht_multi_step(torch::Tensor state, torch::Tensor world,
   float force = 0.f;
   pusht_multi_physics::step_from_snapshot(
       in, tgt_xy, out, n_substeps, nullptr, static_cast<cpFloat>(max_agent_vel),
-      &pen, &force, walls, n, close_right);
+      static_cast<cpFloat>(max_agent_force), &pen, &force, walls, n, close_right);
   auto result = torch::empty({pusht_multi_physics::kStateDim + 2},
                              torch::TensorOptions().dtype(torch::kFloat32));
   std::memcpy(result.data_ptr<float>(), out,

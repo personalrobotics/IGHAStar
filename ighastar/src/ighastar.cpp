@@ -2163,7 +2163,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("step", &pusht_multi_step, py::arg("state"), py::arg("world"),
         py::arg("target"), py::arg("n_substeps") = 10,
         py::arg("close_right") = true, py::arg("max_agent_vel") = 500.0,
-        "Step the multi-tee Chipmunk world. target is one xy per agent.");
+        py::arg("max_agent_force") = std::numeric_limits<double>::infinity(),
+        "Step the multi-tee Chipmunk world. target is one xy per agent. max_agent_force caps the joint that "
+        "drives each pusher (the environment's max_agent_force).");
 #endif
 
   tree_utils::bind_search_tree(m);
