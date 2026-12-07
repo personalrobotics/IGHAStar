@@ -423,6 +423,21 @@ public:
     }
   }
 
+  // Drop a vertex pruned by branch and bound from every V cell that still
+  // names it, so the vertex is freed instead of living until reset(). This
+  // leaves the search unchanged: V is read only by GUpdate, which clears the
+  // active flag of the named vertex, and a pruned vertex is already inactive
+  // and in no queue, so nothing can activate it again. Only levels whose
+  // index the vertex has computed are visited; computing a new one can throw.
+  void release_from_V(const std::shared_ptr<Node> &node) {
+    const size_t levels = std::min(V.size(), node->index.v.size());
+    for (size_t l = 0; l < levels; l++) {
+      auto it = V[l].find(static_cast<int>(node->index.v[l]));
+      if (it != V[l].end() && it->second == node)
+        V[l].erase(it);
+    }
+  }
+
   void combine_Q_v_and_prune() {
     // combine Q_v and inactive_Q_v
     igha::unordered_set<std::shared_ptr<Node>> new_inactive_Q_v;
@@ -437,8 +452,10 @@ public:
       if (node->f < Omega) {
         new_inactive_Q_v.insert(node);
         new_inactive_Q_v_hash.insert(node->hash);
-      } else if (save_pruned_vertices) {
-        pruned.push_back(node);
+      } else {
+        release_from_V(node);
+        if (save_pruned_vertices)
+          pruned.push_back(node);
       }
     }
     for (std::shared_ptr<Node> node : inactive_Q_v) {
@@ -446,8 +463,10 @@ public:
         // put it into new_inactive_Q_v and new inactive_Q_v_hash
         new_inactive_Q_v.insert(node);
         new_inactive_Q_v_hash.insert(node->hash);
-      } else if (save_pruned_vertices) {
-        pruned.push_back(node);
+      } else {
+        release_from_V(node);
+        if (save_pruned_vertices)
+          pruned.push_back(node);
       }
     }
     // now delete the old inactive_Q_v and inactive_Q_v_hash
