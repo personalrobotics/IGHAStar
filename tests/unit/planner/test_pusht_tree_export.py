@@ -80,5 +80,14 @@ def test_goal_is_pose_only_unless_goal_at_rest():
     assert torch.equal(base.get_best_path_with_controls()[0], same.get_best_path_with_controls()[0])
     rest, ok_rest = _search(epsilon=tight, goal_at_rest=True)
     assert ok_rest
-    end = rest.get_best_path_with_controls()[0][-1]
-    assert abs(end[7]) < 5.0 and abs(end[8]) < 5.0 and abs(end[9]) < 0.05
+
+    # PushT paths are goal-first (each edge is exported reversed and the path is walked from the goal to
+    # the root), so row 0 is the terminal state; the last row is next to START, where the block is at rest.
+    def at_rest(row):
+        return abs(row[7]) < 5.0 and abs(row[8]) < 5.0 and abs(row[9]) < 0.05
+
+    base_goal_row = base.get_best_path_with_controls()[0][0]
+    rest_goal_row = rest.get_best_path_with_controls()[0][0]
+    assert abs(base_goal_row[2] - GOAL[2]) < 20 and abs(rest_goal_row[2] - GOAL[2]) < 20  # row 0 is the goal end
+    assert not at_rest(base_goal_row)  # pose-only: this search ends with the block still moving
+    assert at_rest(rest_goal_row)  # goal_at_rest: it ends with the block at rest
