@@ -2,6 +2,7 @@
 // State [16]: ax ay t0x t0y t0a t1x t1y t1a avx avy t0vx t0vy t0w t1vx t1vy t1w
 // Clear bits live on Node, not in the state and not in the hash.
 #pragma once
+#include "pusht_goal.h"
 
 #include <algorithm>
 #include <limits>
@@ -185,6 +186,7 @@ public:
       min_agent_sep = node_info["min_agent_separation"].cast<float>();
     if (node_info.contains("max_agent_force"))
       max_agent_force = node_info["max_agent_force"].cast<float>();
+    pusht_multi_physics::pusher_force_cap() = max_agent_force;  // the cap of the joint that drives the pusher
     if (node_info.contains("objective")) {
       rearrange = node_info["objective"].cast<std::string>() == "rearrange";
     }
@@ -587,7 +589,15 @@ public:
 
   // Body xy plus a small angle term (40 px per radian), same scale single-T used.
   // Without the angle term the search sits near the goal pose and misses epsilon.
+  // One T: the tree labeler's bound (pusht_goal::rearrange_bound, to the cell centre): approach time plus the
+  // larger of translation and rotation time. Several T: the sum below.
   float h_rearrange(const float *pose, const float *goal) const {
+    if constexpr (kNumTees == 1)
+      return pusht_goal::rearrange_bound(pose, goal, epsilon, max_agent_vel, false);
+    else
+      return h_rearrange_sum(pose, goal);
+  }
+  float h_rearrange_sum(const float *pose, const float *goal) const {
     float dist = 0.f;
     for (int i = 0; i < kNumTees; i++) {
       const int b = pusht_multi_physics::tee_pose(i);
@@ -601,9 +611,13 @@ public:
 
   bool tee_at_goal(const float *pose, const float *goal, int tee) const {
     const int b = pusht_multi_physics::tee_pose(tee);
+    // At rest too (mj_pusht planar::tee_at_rest): the T velocity entries of epsilon.
+    const int v = pusht_multi_physics::tee_vel(tee);
     return std::fabs(pose[b] - goal[b]) < epsilon[b] &&
            std::fabs(pose[b + 1] - goal[b + 1]) < epsilon[b + 1] &&
-           std::fabs(wrap_angle(pose[b + 2] - goal[b + 2])) < epsilon[b + 2];
+           std::fabs(wrap_angle(pose[b + 2] - goal[b + 2])) < epsilon[b + 2] &&
+           std::fabs(pose[v]) < epsilon[v] && std::fabs(pose[v + 1]) < epsilon[v + 1] &&
+           std::fabs(pose[v + 2]) < epsilon[v + 2];
   }
 
   // Clear: a tee counts as cleared only if the whole tee is in the exit box
@@ -790,8 +804,8 @@ public:
     bool path_ok = finite_pose(out) && in_agent_workspace(out);
     for (int t = 0; path_ok && t < timesteps; t++)
       path_ok = in_agent_workspace(inter + t * n_dims);
-    return path_ok && pen_inc <= max_penetration_px &&
-           peak_force <= max_agent_force;
+    (void)peak_force;  // no force test: the joint that drives the pusher caps its force
+    return path_ok && pen_inc <= max_penetration_px;
   }
 
   // The child node for one valid edge: state ns, the substep states inter, and the action that made it.
