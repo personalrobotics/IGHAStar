@@ -67,7 +67,12 @@ std::shared_ptr<SearchTree> export_search_tree(
   }
 
   const int64_t N = static_cast<int64_t>(nodes.size());
-  const int T = timesteps;
+  // PUSHT_SKIP_EDGES: poses and parents only. A 100-tick tree copies another
+  // full edge per node, and that second copy does not fit at 600k expansions.
+  // The exported edge length is then 0, so the edges, edge_controls and
+  // intermediate_times getters see shapes that match their empty storage.
+  const bool keep_edges = std::getenv("PUSHT_SKIP_EDGES") == nullptr;
+  const int T = keep_edges ? timesteps : 0;
   tree->num_nodes = N;
   tree->timesteps = T;
   tree->poses.resize(N * n_dims);
@@ -82,10 +87,7 @@ std::shared_ptr<SearchTree> export_search_tree(
   tree->expand_index.resize(N);
   tree->has_edge.assign(N, 0);
   tree->has_times.assign(N, 0);
-  // PUSHT_SKIP_EDGES: poses and parents only. A 100-tick tree copies another
-  // full edge per node, and that second copy does not fit at 600k expansions.
-  const bool keep_edges = std::getenv("PUSHT_SKIP_EDGES") == nullptr;
-  const size_t edge_n = keep_edges ? static_cast<size_t>(N) * T : 0;
+  const size_t edge_n = static_cast<size_t>(N) * T;
   tree->edges.assign(edge_n * n_dims, 0.f);
   tree->edge_controls.assign(edge_n * n_cont, 0.f);
   tree->intermediate_times.assign(edge_n, 0.f);
@@ -107,7 +109,7 @@ std::shared_ptr<SearchTree> export_search_tree(
     // generator order, which is also the control order, so flip poses and
     // clocks back together.
     const bool backward = node.time_direction < 0;
-    if (keep_edges && node.parent && node.intermediate_poses && T > 0) {
+    if (node.parent && node.intermediate_poses && T > 0) {
       for (int t = 0; t < T; t++) {
         const int src = backward ? T - 1 - t : t;
         std::copy(node.intermediate_poses + src * n_dims,
@@ -121,7 +123,7 @@ std::shared_ptr<SearchTree> export_search_tree(
       }
       tree->has_edge[i] = 1;
     }
-    if (keep_edges && node.intermediate_times && T > 0) {
+    if (node.intermediate_times && T > 0) {
       for (int t = 0; t < T; t++) {
         const int src = backward ? T - 1 - t : t;
         tree->intermediate_times[row + static_cast<size_t>(t)] =

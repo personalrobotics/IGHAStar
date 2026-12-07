@@ -33,13 +33,16 @@ PUSHT_HD inline float heuristic(const float *pose, const float *goal, float max_
   return max_agent_vel > 0.f ? block_distance(pose, goal) / max_agent_vel : 0.f;
 }
 
-// Block x, y, yaw inside epsilon[2..4], and the block at rest under epsilon[7..9].
-PUSHT_HD inline bool reached_goal(const float *pose, const float *goal, const float *epsilon) {
+// Block x, y, yaw inside epsilon[2..4]. With at_rest (node_info goal_at_rest, default off), the block's
+// velocity bvx, bvy, bw must also be inside epsilon[7..9]. Off, the test is pose-only, as before.
+PUSHT_HD inline bool reached_goal(const float *pose, const float *goal, const float *epsilon,
+                                  bool at_rest) {
   float dx = pose[2] - goal[2];
   float dy = pose[3] - goal[3];
   float dth = wrap_pi(pose[4] - goal[4]);
-  return fabsf(dx) < epsilon[2] && fabsf(dy) < epsilon[3] && fabsf(dth) < epsilon[4] &&
-         fabsf(pose[7]) < epsilon[7] && fabsf(pose[8]) < epsilon[8] && fabsf(pose[9]) < epsilon[9];
+  bool pose_ok = fabsf(dx) < epsilon[2] && fabsf(dy) < epsilon[3] && fabsf(dth) < epsilon[4];
+  return pose_ok && (!at_rest || (fabsf(pose[7]) < epsilon[7] && fabsf(pose[8]) < epsilon[8] &&
+                                  fabsf(pose[9]) < epsilon[9]));
 }
 
 // True when the cell is covered and no unexpanded node has g + h below best_cost.
