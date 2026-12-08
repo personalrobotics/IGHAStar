@@ -27,7 +27,15 @@
 #endif
 #include IGHASTAR_ENV_HEADER
 // END ENVIRONMENT
+#include <chrono>
+
 #include "utils/config_utils.h"
+
+static float us_since(std::chrono::high_resolution_clock::time_point t0) {
+  return std::chrono::duration<float, std::micro>(
+             std::chrono::high_resolution_clock::now() - t0)
+      .count();
+}
 #include "utils/sampling_utils.h"
 #include "utils/tree_utils.h"
 #include "utils/tree_utils.cpp"
@@ -41,43 +49,6 @@
 #include "utils/hash_map.h"
 
 using namespace std;
-
-// Simple barrier implementation for C++11/14/17 compatibility
-class SimpleBarrier {
-public:
-  explicit SimpleBarrier(int count)
-      : threshold(count), count(count), generation(0) {}
-
-  void arrive_and_wait() {
-    std::unique_lock<std::mutex> lock(mutex);
-    int gen = generation;
-    if (--count == 0) {
-      generation++;
-      count = threshold;
-      cv.notify_all();
-    } else {
-      cv.wait(lock, [this, gen] { return gen != generation; });
-    }
-  }
-
-  // Arrive without waiting - used when one thread finishes and needs to release
-  // the other
-  void arrive_and_notify() {
-    std::unique_lock<std::mutex> lock(mutex);
-    if (--count == 0) {
-      generation++;
-      count = threshold;
-      cv.notify_all();
-    }
-  }
-
-private:
-  std::mutex mutex;
-  std::condition_variable cv;
-  int threshold;
-  int count;
-  int generation;
-};
 
 class IGHAStar {
 public:
@@ -111,6 +82,10 @@ public:
   float goal_check_time;
   float overhead_time;
   float g_update_time;
+  float level_combine_time = 0;
+  float level_resolution_time = 0;
+  float level_activate_time = 0;
+  float setup_time = 0;
   int switches;
   int Q_v_size;
   int max_level_profile;
@@ -279,6 +254,10 @@ public:
     goal_check_time = 0;
     overhead_time = 0;
     g_update_time = 0;
+    level_combine_time = 0;
+    level_resolution_time = 0;
+    level_activate_time = 0;
+    setup_time = 0;
     Q_v_size = 0;
     switches = 0;
     max_level_profile = 0;
@@ -439,6 +418,7 @@ public:
   }
 
   void combine_Q_v_and_prune() {
+    auto level_t0 = std::chrono::high_resolution_clock::now();
     // combine Q_v and inactive_Q_v
     igha::unordered_set<std::shared_ptr<Node>> new_inactive_Q_v;
     igha::unordered_set<size_t> new_inactive_Q_v_hash;
@@ -474,9 +454,11 @@ public:
     inactive_Q_v_hash.clear();
     inactive_Q_v = new_inactive_Q_v;
     inactive_Q_v_hash = new_inactive_Q_v_hash;
+    level_combine_time += us_since(level_t0);
   }
 
   void change_resolution_g_update() {
+    auto level_t0 = std::chrono::high_resolution_clock::now();
     level = next_level;
 
     // // Extend G and V if new level hasn't been seen yet
@@ -511,9 +493,11 @@ public:
         nodes[i]->rank = i;
       }
     }
+    level_resolution_time += us_since(level_t0);
   }
 
   void Activate() {
+    auto level_t0 = std::chrono::high_resolution_clock::now();
     // for performance reasons, we are branching-bounding the nodes in the
     // activate method.
     std::vector<std::shared_ptr<Node>> unsorted_Q_v;
@@ -548,6 +532,7 @@ public:
         std::priority_queue<std::shared_ptr<Node>,
                             std::vector<std::shared_ptr<Node>>, NodePtrCompare>(
             NodePtrCompare{}, std::move(unsorted_Q_v));
+    level_activate_time += us_since(level_t0);
   }
 
   // Run the tolerance + approximate-dominance check on a freshly retrieved
@@ -709,6 +694,7 @@ public:
   void search(float *start, float *goal, int expansion_limit_,
               int hysteresis_threshold_, bool ignore_goal_validity) {
     reset();
+    auto setup_t0 = std::chrono::high_resolution_clock::now();
     expansion_limit = expansion_limit_;
     if (hysteresis_threshold_ >= 0) {
       hysteresis_threshold = hysteresis_threshold_;
@@ -743,6 +729,7 @@ public:
     start_node->f = env->heuristic(start_node->pose, goal_node->pose);
 
     initialize(start_node);
+    setup_time += us_since(setup_t0);
 
     // main search loop:
     bool goal_reached = false;
@@ -884,11 +871,14 @@ public:
                       torch::Tensor world_tensor, int expansion_limit,
                       int hysteresis_threshold,
                       bool ignore_goal_validity = false) {
+    auto world_t0 = std::chrono::high_resolution_clock::now();
     env->set_world(world_tensor);
+    float world_us = us_since(world_t0);
     auto start = start_tensor.contiguous().data_ptr<float>();
     auto goal = goal_tensor.contiguous().data_ptr<float>();
     search(start, goal, expansion_limit, hysteresis_threshold,
            ignore_goal_validity);
+    setup_time += world_us;
     if (debug) {
       std::cout << "Search finished" << expansion_counter << std::endl;
     }
@@ -1049,6 +1039,18 @@ public:
                            expansion_list, cost_exp_list);
   }
 
+  // Extra per-expansion timers in microseconds. get_profiler_info keeps its
+  // fixed 10-tuple so existing callers still unpack it.
+  py::dict get_time_breakdown() {
+    float n = expansion_counter > 0 ? expansion_counter : 1;
+    py::dict d;
+    d["level_combine"] = level_combine_time / n;
+    d["level_resolution"] = level_resolution_time / n;
+    d["level_activate"] = level_activate_time / n;
+    d["setup"] = setup_time / n;
+    return d;
+  }
+
   // Number of vertices expanded preemptively (cached) during the last search.
   long get_preemptive_expansions() { return preemptive_expansions; }
   long get_preemptive_hits() { return preemptive_hits; }
@@ -1099,9 +1101,6 @@ public:
   // Profiling lists mutex
   std::mutex profiling_lists_mutex;
 
-  // Synchronization barrier for parallel expansion
-  std::unique_ptr<SimpleBarrier> expansion_barrier;
-
   // Profiling related variables (aggregated from both searches)
   std::chrono::high_resolution_clock::time_point start_time;
   std::chrono::high_resolution_clock::time_point end_time;
@@ -1109,6 +1108,8 @@ public:
   float goal_check_time;
   float overhead_time;
   float g_update_time;
+  float near_meet_time = 0;
+  float init_time = 0;
   int switches;
   int max_level_profile;
   std::vector<int> expansion_list;
@@ -1369,8 +1370,7 @@ public:
   // Worker function for one search direction
   // Structure mirrors IGHAStar::search() with added synchronization and
   // near-meet detection
-  // Runs search_worker. If it throws, record the error and release the other thread: it may be waiting at the
-  // expansion barrier, and both loops stop once search_complete is set.
+  // Runs search_worker. If it throws, record the error; both loops stop once search_complete is set.
   void search_worker_guarded(IGHAStar *search, IGHAStar *other_search,
                              std::shared_ptr<Node> start_node,
                              std::shared_ptr<Node> goal_node,
@@ -1388,8 +1388,6 @@ public:
       }
       search_complete.store(true);
       (is_forward ? forward_finished : backward_finished).store(true);
-      if (!(is_forward ? backward_finished : forward_finished).load())
-        expansion_barrier->arrive_and_notify();
     }
   }
 
@@ -1419,6 +1417,8 @@ public:
       log_stream.flush();
     }
     std::vector<std::shared_ptr<Node>> best_path_local;
+    // Thread-local so the two workers don't race on the shared clocks.
+    float local_goal = 0, local_succ = 0, local_insert = 0, local_nm = 0;
     // Outer loop: mirrors IGHAStar's outer while loop
     // while (expansion_counter < expansion_limit && (!Q_v.empty() or
     // !inactive_Q_v.empty()))
@@ -1438,18 +1438,9 @@ public:
       while (total_expansions.load() < expansion_limit &&
              !search_complete.load() && search->level <= level_limit) {
         if (debug) {
-          log_stream << "arrive and wait" << std::endl;
-        }
-        // === SYNCHRONIZATION POINT: Wait for both threads before each
-        // expansion === If the other search has finished, skip barrier wait and
-        // continue
-        if (!other_finished.load()) {
-          expansion_barrier->arrive_and_wait();
-        }
-        if (debug) {
           log_stream << "check termination conditions" << std::endl;
         }
-        // Check termination conditions after synchronization
+        // Check termination conditions
         if (search_complete.load())
           break;
         if (my_finished.load() && other_finished.load()) {
@@ -1478,8 +1469,8 @@ public:
           break;
         }
 
-        // Timing measurement start
-        start_time = std::chrono::high_resolution_clock::now();
+        // Per-thread clocks. The member start_time is shared by both workers.
+        auto slot_t0 = std::chrono::high_resolution_clock::now();
         if (debug) {
           log_stream << "start time measurement" << std::endl;
         }
@@ -1567,12 +1558,9 @@ public:
           }
           break; // exit inner loop after finding goal (mirrors IGHAStar)
         }
-        end_time = std::chrono::high_resolution_clock::now();
-        goal_check_time +=
-            std::chrono::duration<float, std::micro>(end_time - start_time)
-                .count();
+        local_goal += us_since(slot_t0);
 
-        start_time = std::chrono::high_resolution_clock::now();
+        slot_t0 = std::chrono::high_resolution_clock::now();
         // Generate successors - mirrors IGHAStar
         if (debug) {
           log_stream << "generate successors" << std::endl;
@@ -1584,17 +1572,15 @@ public:
             search->preemptive_enabled
                 ? search->expand_with_preemption(v, goal_node)
                 : search->env->Succ(v, goal_node);
-        end_time = std::chrono::high_resolution_clock::now();
-        successor_time +=
-            std::chrono::duration<float, std::micro>(end_time - start_time)
-                .count();
+        local_succ += us_since(slot_t0);
 
         search->expansion_counter++;
         int global_exp = total_expansions.fetch_add(1) + 1;
         v->expand_index = global_exp;
         search->at_least_one_expansion = true;
 
-        start_time = std::chrono::high_resolution_clock::now();
+        slot_t0 = std::chrono::high_resolution_clock::now();
+        float nm_at_loop = local_nm;
         // Process successors - mirrors IGHAStar
         for (auto &neighbor : neighbors) {
           bool tolerance_check =
@@ -1651,13 +1637,10 @@ public:
                          other_start_node, is_forward, log_stream);
             // technically, NearMeet is overloading the "NearMeet", as well as
             // getNearMeetCost
-            auto nm_end_time = std::chrono::high_resolution_clock::now();
-            // log it to log_stream:
+            float nm_us = us_since(nm_start_time);
+            local_nm += nm_us;
             if (debug) {
-              log_stream << "time for checking near meets: "
-                         << std::chrono::duration<float, std::micro>(
-                                nm_end_time - nm_start_time)
-                                .count()
+              log_stream << "time for checking near meets: " << nm_us
                          << " microseconds" << std::endl;
             }
             if (found) {
@@ -1670,6 +1653,7 @@ public:
             }
           }
         }
+        local_insert += us_since(slot_t0) - (local_nm - nm_at_loop);
         {
           std::lock_guard<std::mutex> lock(profiling_lists_mutex);
           cost_exp_list.push_back(shared_Omega.load());
@@ -1720,10 +1704,6 @@ public:
                      << " and inactive_Q_v size: "
                      << search->inactive_Q_v.size() << std::endl;
         }
-        // Release barrier so other thread can continue if it's waiting
-        if (!other_finished.load()) {
-          expansion_barrier->arrive_and_notify();
-        }
         break;
       }
       switches++;
@@ -1748,17 +1728,19 @@ public:
     if (debug) {
       log_stream << "exit outer loop" << std::endl;
     }
+    {
+      std::lock_guard<std::mutex> lock(profiling_lists_mutex);
+      goal_check_time += local_goal;
+      successor_time += local_succ;
+      g_update_time += local_insert;
+      near_meet_time += local_nm;
+    }
     // Signal that this search is done
     my_finished.store(true);
     if (debug) {
       // print the average successor time at this point:
       log_stream << "average successor time: "
                  << successor_time / total_expansions.load() << std::endl;
-    }
-    // Release barrier one final time so other thread can continue if it's
-    // waiting
-    if (!other_finished.load()) {
-      expansion_barrier->arrive_and_notify();
     }
   }
 
@@ -1783,6 +1765,8 @@ public:
     goal_check_time = 0;
     overhead_time = 0;
     g_update_time = 0;
+    near_meet_time = 0;
+    init_time = 0;
     switches = 0;
     max_level_profile = 0;
     expansion_list.clear();
@@ -1836,9 +1820,6 @@ public:
     reset_LCR_table(forward_search, forward_start);
     reset_LCR_table(backward_search, backward_start);
 
-    // Create barrier for 2 threads
-    expansion_barrier = std::make_unique<SimpleBarrier>(2);
-
     // run naive if hysteresis_threshold is negative:
     if (hysteresis_threshold < 0) {
       forward_search->run_naive = true;
@@ -1885,6 +1866,7 @@ public:
     end_time = std::chrono::high_resolution_clock::now();
     float initialization_time =
         std::chrono::duration<float, std::micro>(end_time - start_time).count();
+    init_time = initialization_time;
     if (debug) {
       std::cout << "Initialization time: " << initialization_time
                 << " microseconds" << std::endl;
@@ -1934,14 +1916,17 @@ public:
                       torch::Tensor world_tensor, int expansion_limit,
                       int hysteresis_threshold,
                       bool ignore_goal_validity = false) {
+    auto world_t0 = std::chrono::high_resolution_clock::now();
     forward_search->env->set_world(world_tensor);
     backward_search->env->set_world(world_tensor);
+    float world_us = us_since(world_t0);
 
     auto start = start_tensor.contiguous().data_ptr<float>();
     auto goal = goal_tensor.contiguous().data_ptr<float>();
 
     search(start, goal, expansion_limit, hysteresis_threshold,
            ignore_goal_validity);
+    init_time += world_us;
 
     // TODO: same post-search pass as IGHAStar::search_adapter. When the search
     // stops, goal-check vertices that were generated but not popped (active,
@@ -2101,6 +2086,21 @@ public:
                            max_level_profile, total_Q_v_size, total_exp,
                            expansion_list, cost_exp_list);
   }
+
+  // Extra per-expansion timers in microseconds, summed over both directions.
+  py::dict get_time_breakdown() {
+    float n = std::max(total_expansions.load(), 1);
+    auto both = [&](float IGHAStar::*t) {
+      return (forward_search->*t + backward_search->*t) / n;
+    };
+    py::dict d;
+    d["near_meet"] = near_meet_time / n;
+    d["level_combine"] = both(&IGHAStar::level_combine_time);
+    d["level_resolution"] = both(&IGHAStar::level_resolution_time);
+    d["level_activate"] = both(&IGHAStar::level_activate_time);
+    d["setup"] = init_time / n;
+    return d;
+  }
 };
 
 // PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -2130,6 +2130,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_best_path", &IGHAStar::get_best_path)
       .def("get_best_path_with_controls", &IGHAStar::get_best_path_with_controls)
       .def("get_profiler_info", &IGHAStar::get_profiler_info)
+      .def("get_time_breakdown", &IGHAStar::get_time_breakdown)
       .def("get_preemptive_expansions",
            &IGHAStar::get_preemptive_expansions)
       .def("get_preemptive_hits", &IGHAStar::get_preemptive_hits)
@@ -2181,6 +2182,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_total_expansions", &BiIGHAStar::get_total_expansions)
       .def("get_best_cost", &BiIGHAStar::get_best_cost)
       .def("get_profiler_info", &BiIGHAStar::get_profiler_info)
+      .def("get_time_breakdown", &BiIGHAStar::get_time_breakdown)
       .def("get_preemptive_expansions",
            &BiIGHAStar::get_preemptive_expansions)
       .def("get_search_tree", &BiIGHAStar::get_search_tree);
