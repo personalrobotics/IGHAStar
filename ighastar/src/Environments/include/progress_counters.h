@@ -1,4 +1,4 @@
-// Counters an environment reports through its required progress() method.
+// Counters an environment reports through its progress() method.
 // search(..., progress=fn) adds what progress() returns under report["env"]
 // (Environments/README.md, "Search progress callback").
 //

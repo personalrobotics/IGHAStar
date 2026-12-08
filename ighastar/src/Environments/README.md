@@ -17,7 +17,7 @@ Environments/
 │   ├── node.h             # Node and NodePtrCompare, included by every env
 │   ├── solve_2pbvp.h      # shared near-meet solver, geometric or mpc
 │   ├── trajectory_export.h # path and control tensors for get_best_path
-│   ├── progress_counters.h # counters for the required progress() method
+│   ├── progress_counters.h # counters for the progress() method
 │   ├── lazy_index.h
 │   ├── kinematic.h
 │   ├── kinematic_cpu.h
@@ -176,15 +176,24 @@ elevation representation only and rejects 4D tensors.
   ```
   Controls for the same rows as the path tensor. `get_best_path_with_controls` calls this. Both writers live in `trajectory_export.h`. On a backward edge the stored poses are reversed and the controls are not; the control read undoes that so each control row matches its path row.
 
-**progress**
+**progress** (optional, but warned about when missing)
   ```cpp
   std::map<std::string, long long> progress() const;
   ```
   The environment's own counters. `search(..., progress=fn)` puts them under `report["env"]`
   ([Search progress callback](#search-progress-callback)). It must be callable with no arguments and return
-  something pybind11 can convert, such as a `std::map` or a `py::dict`. `ighastar.cpp` checks this at compile
-  time: an environment without it fails to build with `The environment must define progress()`. A missing or
-  misspelled hook therefore cannot leave `"env"` silently empty.
+  something pybind11 can convert, such as a `std::map` or a `py::dict`. An environment without it still builds,
+  and its progress reports still arrive, but without `"env"`. A `search` given a callback then prints a Python
+  `UserWarning`:
+
+  ```
+  UserWarning: IGHA*: this environment does not define progress(), so the progress reports will not include its
+  counters (report["env"]). Define progress() in the environment to add them: see Environments/README.md (Search
+  progress callback) and Environments/include/progress_counters.h.
+  ```
+
+  So a missing or misspelled hook is not silent. Python's warning filters apply: it is shown once per calling line,
+  and it can be silenced, or turned into an error with `warnings.simplefilter("error")`.
 
   Every built-in environment uses `ProgressCounters` from `progress_counters.h`. It reports `succ_calls` (vertices
   expanded; a batch of M vertices counts M) and `successors` (successors returned), counted since the planner was
@@ -367,9 +376,10 @@ Report keys:
 | `first_solution_expansion` | expansion count when the first solution was found, or `None` |
 | `level`, `Q_v`, `inactive_Q_v`, `Seen` | `IGHAStar`: the current level and queue sizes |
 | `forward`, `backward` | `BiIGHAStar`: a dict with `level`, `Q_v`, `inactive_Q_v` and `Seen` for each direction |
-| `env` | the environment's `progress()` value: `succ_calls` and `successors` for the built-in environments (`BiIGHAStar`: `{"forward": ..., "backward": ...}`) |
+| `env` | the environment's `progress()` value: `succ_calls` and `successors` for the built-in environments (`BiIGHAStar`: `{"forward": ..., "backward": ...}`). Absent if the environment has no `progress()`. |
 
-Every environment defines `progress()` ([Required Methods](#required-methods)). It is called with the GIL held.
+`progress()` is described under [Required Methods](#required-methods). Without it, `search` warns when given a
+callback. It is called with the GIL held.
 
 ---
 

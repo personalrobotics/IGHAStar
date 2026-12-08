@@ -20,18 +20,38 @@ namespace progress {
 namespace py = pybind11;
 using clock = std::chrono::steady_clock;
 
-// Every environment must define progress(): callable with no arguments, and
-// returning something pybind11 can convert (a std::map<std::string, long long>,
-// a py::dict, ...). Its value is reported under "env". ighastar.cpp checks this
-// at compile time, so a missing or misspelled hook fails the build instead of
-// silently reporting nothing. progress_counters.h has a ready-made counter.
+// An environment can define progress(): callable with no arguments, returning
+// something pybind11 can convert (a std::map<std::string, long long>, a
+// py::dict, ...). Its value is reported under "env". progress_counters.h has a
+// ready-made counter, which every built-in environment uses. Without the hook
+// the reports still arrive, with no "env" key, and search(..., progress=fn)
+// warns (warn_if_no_env_progress), so a missing or misspelled hook is not
+// silent.
 template <class E, class = void> struct has_env_progress : std::false_type {};
 template <class E>
 struct has_env_progress<E, std::void_t<decltype(std::declval<E &>().progress())>>
     : std::bool_constant<!std::is_void_v<decltype(std::declval<E &>().progress())>> {};
 
 template <class E> void add_env(py::dict &d, const char *key, E *env) {
-  d[key] = env->progress(); // the accessor takes Python objects and STL values
+  if constexpr (has_env_progress<E>::value)
+    d[key] = env->progress(); // the accessor takes Python objects and STL values
+}
+
+// A Python UserWarning when E has no progress(). Python's warning filters
+// apply: shown once per calling line by default, and it can be silenced or
+// turned into an error (then it raises here).
+template <class E> void warn_if_no_env_progress() {
+  if constexpr (!has_env_progress<E>::value) {
+    py::gil_scoped_acquire gil;
+    if (PyErr_WarnEx(PyExc_UserWarning,
+                     "IGHA*: this environment does not define progress(), so "
+                     "the progress reports will not include its counters "
+                     "(report[\"env\"]). Define progress() in the environment "
+                     "to add them: see Environments/README.md (Search progress "
+                     "callback) and Environments/include/progress_counters.h.",
+                     1) < 0)
+      throw py::error_already_set();
+  }
 }
 
 class Timer {

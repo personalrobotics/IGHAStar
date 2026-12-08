@@ -30,7 +30,7 @@
 
 class Environment : public GenericEnvironmentBase {
 public:
-  // Required by IGHA*: search(..., progress=fn) reports this under "env".
+  // search(..., progress=fn) reports this under "env" (Environments/README.md).
   // Counted in Succ_batched (Succ goes through it).
   ProgressCounters progress_counters;
   std::map<std::string, long long> progress() const {

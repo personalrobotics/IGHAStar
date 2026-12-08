@@ -107,7 +107,7 @@ inline bool traj_filter_self_check() {
 
 class Environment {
 public:
-  // Required by IGHA*: search(..., progress=fn) reports this under "env".
+  // search(..., progress=fn) reports this under "env" (Environments/README.md).
   ProgressCounters progress_counters;
   std::map<std::string, long long> progress() const {
     return progress_counters.report();

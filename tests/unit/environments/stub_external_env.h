@@ -14,10 +14,10 @@ public:
   Environment(const py::dict &config, int time_direction_ = 1)
       : GenericEnvironmentBase(config, time_direction_) {}
 
-  // Required progress hook: reported under "env" by search(..., progress=fn).
+  // Progress hook: reported under "env" by search(..., progress=fn).
   // A py::dict here; the built-in environments return a std::map
   // (progress_counters.h). test_external_env.py removes this method to check
-  // that a build without it fails.
+  // that a search without it warns and reports no "env".
   py::dict progress() const {
     py::dict d;
     d["probe"] = 1.0;
