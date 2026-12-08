@@ -163,6 +163,17 @@ python3 examples/standalone/example.py --config Configs/kinodynamic_example.yml 
 python3 examples/standalone/example.py --config Configs/simple_example.yml --bidirectional
 ```
 
+BiIGHA* runs its forward and backward searches on two threads. `bidirectional_mode` in the config (top level or
+`experiment_info_default`) sets how they share work:
+
+- `deterministic` (the default): the two searches take turns, one step each. The path, the cost after every
+  expansion and the expansion list are the same on every run.
+- `fast`: both searches run at the same time with no synchronization. This is faster (about 1.2x on the Allen
+  Backside kinodynamic set on an RTX 3080), but the result can differ from run to run.
+
+The backward search starts from goal states sampled around the goal. `goal_sampling_config.seed` (default 0) seeds
+that sampler and the near-meet perturbation cache, so each run samples the same states.
+
 <p align="center">
   <table>
     <tr>

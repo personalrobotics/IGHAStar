@@ -27,7 +27,15 @@
 #endif
 #include IGHASTAR_ENV_HEADER
 // END ENVIRONMENT
+#include <chrono>
+
 #include "utils/config_utils.h"
+
+static float us_since(std::chrono::high_resolution_clock::time_point t0) {
+  return std::chrono::duration<float, std::micro>(
+             std::chrono::high_resolution_clock::now() - t0)
+      .count();
+}
 #include "utils/sampling_utils.h"
 #include "utils/tree_utils.h"
 #include "utils/tree_utils.cpp"
@@ -41,43 +49,6 @@
 #include "utils/hash_map.h"
 
 using namespace std;
-
-// Simple barrier implementation for C++11/14/17 compatibility
-class SimpleBarrier {
-public:
-  explicit SimpleBarrier(int count)
-      : threshold(count), count(count), generation(0) {}
-
-  void arrive_and_wait() {
-    std::unique_lock<std::mutex> lock(mutex);
-    int gen = generation;
-    if (--count == 0) {
-      generation++;
-      count = threshold;
-      cv.notify_all();
-    } else {
-      cv.wait(lock, [this, gen] { return gen != generation; });
-    }
-  }
-
-  // Arrive without waiting - used when one thread finishes and needs to release
-  // the other
-  void arrive_and_notify() {
-    std::unique_lock<std::mutex> lock(mutex);
-    if (--count == 0) {
-      generation++;
-      count = threshold;
-      cv.notify_all();
-    }
-  }
-
-private:
-  std::mutex mutex;
-  std::condition_variable cv;
-  int threshold;
-  int count;
-  int generation;
-};
 
 class IGHAStar {
 public:
@@ -111,6 +82,10 @@ public:
   float goal_check_time;
   float overhead_time;
   float g_update_time;
+  float level_combine_time = 0;
+  float level_resolution_time = 0;
+  float level_activate_time = 0;
+  float setup_time = 0;
   int switches;
   int Q_v_size;
   int max_level_profile;
@@ -176,6 +151,26 @@ public:
   // cannot see them unless they are kept here. Config key: save_search_tree.
   bool save_pruned_vertices = false;
   std::vector<std::shared_ptr<Node>> pruned;
+
+  // Test hook (tests/unit/planner/test_pruned_vertices_freed.py): with
+  // watch_pruned set, each pruned vertex is watched through a weak_ptr, and
+  // live_pruned() returns (still alive, watched). A vertex on a recorded path
+  // (paths: best_path_list, every solution found) is meant to stay alive, so
+  // it is not counted.
+  bool watch_pruned = false;
+  std::vector<std::weak_ptr<Node>> pruned_watch;
+  std::pair<int, int> live_pruned(
+      const std::vector<std::vector<std::shared_ptr<Node>>> &paths) const {
+    std::unordered_set<const Node *> on_paths;
+    for (const auto &path : paths)
+      for (const auto &node : path)
+        on_paths.insert(node.get());
+    int n = 0;
+    for (const auto &w : pruned_watch)
+      if (auto node = w.lock())
+        n += on_paths.count(node.get()) == 0;
+    return {n, static_cast<int>(pruned_watch.size())};
+  }
 
   // Drop every preemptive cache (and the stash), breaking the parent <-> child
   // reference cycles of the caches no search consumed.
@@ -279,6 +274,10 @@ public:
     goal_check_time = 0;
     overhead_time = 0;
     g_update_time = 0;
+    level_combine_time = 0;
+    level_resolution_time = 0;
+    level_activate_time = 0;
+    setup_time = 0;
     Q_v_size = 0;
     switches = 0;
     max_level_profile = 0;
@@ -296,6 +295,7 @@ public:
     preemptive_hits = 0;
     at_least_one_expansion = false;
     pruned.clear();
+    pruned_watch.clear();
   }
 
   // activate method for HA*M
@@ -438,7 +438,22 @@ public:
     }
   }
 
-  void combine_Q_v_and_prune() {
+  // released, if given, receives every vertex pruned here, so that a caller
+  // holding its own references (BiIGHAStar's LCR tables) can drop them too.
+  void combine_Q_v_and_prune(
+      std::vector<std::shared_ptr<Node>> *released = nullptr) {
+    auto level_t0 = std::chrono::high_resolution_clock::now();
+    std::vector<std::shared_ptr<Node>> pruned_here;
+    auto prune = [&](const std::shared_ptr<Node> &node) {
+      release_from_V(node);
+      pruned_here.push_back(node);
+      if (released)
+        released->push_back(node);
+      if (save_pruned_vertices)
+        pruned.push_back(node);
+      if (watch_pruned)
+        pruned_watch.push_back(node);
+    };
     // combine Q_v and inactive_Q_v
     igha::unordered_set<std::shared_ptr<Node>> new_inactive_Q_v;
     igha::unordered_set<size_t> new_inactive_Q_v_hash;
@@ -453,9 +468,7 @@ public:
         new_inactive_Q_v.insert(node);
         new_inactive_Q_v_hash.insert(node->hash);
       } else {
-        release_from_V(node);
-        if (save_pruned_vertices)
-          pruned.push_back(node);
+        prune(node);
       }
     }
     for (std::shared_ptr<Node> node : inactive_Q_v) {
@@ -464,9 +477,7 @@ public:
         new_inactive_Q_v.insert(node);
         new_inactive_Q_v_hash.insert(node->hash);
       } else {
-        release_from_V(node);
-        if (save_pruned_vertices)
-          pruned.push_back(node);
+        prune(node);
       }
     }
     // now delete the old inactive_Q_v and inactive_Q_v_hash
@@ -474,9 +485,48 @@ public:
     inactive_Q_v_hash.clear();
     inactive_Q_v = new_inactive_Q_v;
     inactive_Q_v_hash = new_inactive_Q_v_hash;
+    release_from_preemption(pruned_here);
+    level_combine_time += us_since(level_t0);
+  }
+
+  // Preemption also holds pruned vertices: the stash, preexpanded_nodes, and
+  // the parent <-> child cycle of an unused cached_succ. Drop all three so the
+  // vertices are freed, as release_from_V does for V. This leaves the search
+  // unchanged (admissible heuristic): a child c of a pruned u has
+  // f_c >= f_u >= Omega on any path that reaches the goal, so the post-search
+  // pass would skip it too.
+  void release_from_preemption(const std::vector<std::shared_ptr<Node>> &gone_nodes) {
+    if (!preemptive_enabled || gone_nodes.empty())
+      return;
+    igha::unordered_set<const Node *> gone;
+    for (const auto &node : gone_nodes) {
+      gone.insert(node.get());
+      node->cached_succ.clear(); // breaks the cycle: the children are freed
+      node->preexpanded = false;
+    }
+    auto is_gone = [&](const std::shared_ptr<Node> &n) {
+      return gone.count(n.get()) > 0;
+    };
+    preexpanded_nodes.erase(std::remove_if(preexpanded_nodes.begin(),
+                                           preexpanded_nodes.end(), is_gone),
+                            preexpanded_nodes.end());
+    unexpanded_stash.erase(std::remove_if(unexpanded_stash.begin(),
+                                          unexpanded_stash.end(), is_gone),
+                           unexpanded_stash.end());
+    if (stash_best_first) {
+      std::vector<std::shared_ptr<Node>> keep;
+      while (!stash_pq.empty()) {
+        if (!is_gone(stash_pq.top()))
+          keep.push_back(stash_pq.top());
+        stash_pq.pop();
+      }
+      for (auto &n : keep)
+        stash_pq.push(n);
+    }
   }
 
   void change_resolution_g_update() {
+    auto level_t0 = std::chrono::high_resolution_clock::now();
     level = next_level;
 
     // // Extend G and V if new level hasn't been seen yet
@@ -511,9 +561,11 @@ public:
         nodes[i]->rank = i;
       }
     }
+    level_resolution_time += us_since(level_t0);
   }
 
   void Activate() {
+    auto level_t0 = std::chrono::high_resolution_clock::now();
     // for performance reasons, we are branching-bounding the nodes in the
     // activate method.
     std::vector<std::shared_ptr<Node>> unsorted_Q_v;
@@ -548,6 +600,7 @@ public:
         std::priority_queue<std::shared_ptr<Node>,
                             std::vector<std::shared_ptr<Node>>, NodePtrCompare>(
             NodePtrCompare{}, std::move(unsorted_Q_v));
+    level_activate_time += us_since(level_t0);
   }
 
   // Run the tolerance + approximate-dominance check on a freshly retrieved
@@ -709,6 +762,7 @@ public:
   void search(float *start, float *goal, int expansion_limit_,
               int hysteresis_threshold_, bool ignore_goal_validity) {
     reset();
+    auto setup_t0 = std::chrono::high_resolution_clock::now();
     expansion_limit = expansion_limit_;
     if (hysteresis_threshold_ >= 0) {
       hysteresis_threshold = hysteresis_threshold_;
@@ -743,6 +797,7 @@ public:
     start_node->f = env->heuristic(start_node->pose, goal_node->pose);
 
     initialize(start_node);
+    setup_time += us_since(setup_t0);
 
     // main search loop:
     bool goal_reached = false;
@@ -884,11 +939,14 @@ public:
                       torch::Tensor world_tensor, int expansion_limit,
                       int hysteresis_threshold,
                       bool ignore_goal_validity = false) {
+    auto world_t0 = std::chrono::high_resolution_clock::now();
     env->set_world(world_tensor);
+    float world_us = us_since(world_t0);
     auto start = start_tensor.contiguous().data_ptr<float>();
     auto goal = goal_tensor.contiguous().data_ptr<float>();
     search(start, goal, expansion_limit, hysteresis_threshold,
            ignore_goal_validity);
+    setup_time += world_us;
     if (debug) {
       std::cout << "Search finished" << expansion_counter << std::endl;
     }
@@ -1039,14 +1097,26 @@ public:
   std::tuple<float, float, float, float, int, int, int, int, std::vector<int>,
              std::vector<float>>
   get_profiler_info() {
-    float avg_successor_time = successor_time / expansion_counter;
-    float avg_goal_check_time = goal_check_time / expansion_counter;
-    float avg_overhead_time = overhead_time / switches;
-    float avg_g_update_time = g_update_time / expansion_counter;
+    float avg_successor_time = expansion_counter > 0 ? successor_time / expansion_counter : 0;
+    float avg_goal_check_time = expansion_counter > 0 ? goal_check_time / expansion_counter : 0;
+    float avg_overhead_time = switches > 0 ? overhead_time / switches : 0;
+    float avg_g_update_time = expansion_counter > 0 ? g_update_time / expansion_counter : 0;
     return std::make_tuple(avg_successor_time, avg_goal_check_time,
                            avg_overhead_time, avg_g_update_time, switches,
                            max_level_profile, Q_v_size, expansion_counter,
                            expansion_list, cost_exp_list);
+  }
+
+  // Extra per-expansion timers in microseconds. get_profiler_info keeps its
+  // fixed 10-tuple so existing callers still unpack it.
+  py::dict get_time_breakdown() {
+    float n = expansion_counter > 0 ? expansion_counter : 1;
+    py::dict d;
+    d["level_combine"] = level_combine_time / n;
+    d["level_resolution"] = level_resolution_time / n;
+    d["level_activate"] = level_activate_time / n;
+    d["setup"] = setup_time / n;
+    return d;
   }
 
   // Number of vertices expanded preemptively (cached) during the last search.
@@ -1081,6 +1151,35 @@ public:
   std::mutex worker_error_mutex;
   std::atomic<bool> backward_finished{false};
 
+  //  take_turn waits for this search's turn (or for the other search to finish), give_turn hands the turn over. 
+  // Both do nothing in fast mode.
+  // bidirectional_mode (config, top level or experiment_info_default):
+  //   "deterministic" (default): the two searches take turns, one step (an expansion, or a level change) each,
+  //     forward first. Nothing in one search runs while the other's step runs, so the result, the cost trace and
+  //     the expansion list are the same every run (with the samplers seeded: goal_sampling_config.seed).
+  //   "fast": both searches run at once with no synchronization; faster, but run-to-run results can differ.
+  bool deterministic = true;
+  std::mutex turn_mutex;
+  std::condition_variable turn_cv;
+  int turn = 0;  // 0: the forward search may step, 1: the backward search may step
+  // Wait until it is this search's turn, or the other search has finished (then nobody hands the turn back).
+  void take_turn(bool is_forward) {
+    if (!deterministic)
+      return;
+    std::unique_lock<std::mutex> lock(turn_mutex);
+    const std::atomic<bool> &other_done = is_forward ? backward_finished : forward_finished;
+    turn_cv.wait(lock, [&] { return turn == (is_forward ? 0 : 1) || other_done.load(); });
+  }
+  void give_turn(bool is_forward) {
+    if (!deterministic)
+      return;
+    {
+      std::lock_guard<std::mutex> lock(turn_mutex);
+      turn = is_forward ? 1 : 0;
+    }
+    turn_cv.notify_all();
+  }
+
   // LCR_table data structures for near-meet detection (protected by LCR_mutex)
   // Each LCR_table cell stores a list of (g-value, node) pairs for multiple
   // vertices
@@ -1096,25 +1195,73 @@ public:
   std::vector<std::vector<std::shared_ptr<Node>>> best_path_list;
   int expansion_limit = 0;
 
+  // Record a path of this cost if it beats the best one so far. The check and
+  // both writes happen under path_mutex, so in fast mode two threads that find
+  // paths at the same time can never raise shared_Omega or leave the worse
+  // path last in best_path_list (get_best_path returns the last one).
+  bool publish_better_path(float cost,
+                           const std::vector<std::shared_ptr<Node>> &path) {
+    std::lock_guard<std::mutex> lock(path_mutex);
+    if (cost >= shared_Omega.load())
+      return false;
+    best_path_list.push_back(path);
+    shared_Omega.store(cost);
+    return true;
+  }
+
+  // Test hook for publish_better_path. Clears this planner's result, then
+  // n_threads threads each publish the costs n_costs, n_costs - 1, ..., 1 at
+  // once, so most calls race to lower the same Omega. Each path holds `cost`
+  // empty entries, so its length says which cost it was published with.
+  // Returns the final best cost and the length of every recorded path, in
+  // order: with a correct publish the lengths strictly fall, ending at 1.
+  std::tuple<float, std::vector<int>> stress_publish_better_path(int n_threads,
+                                                                 int n_costs) {
+    shared_Omega.store(1e5f);
+    best_path_list.clear();
+    std::vector<std::thread> threads;
+    for (int t = 0; t < n_threads; t++)
+      threads.emplace_back([&] {
+        for (int c = n_costs; c >= 1; c--)
+          publish_better_path(static_cast<float>(c),
+                              std::vector<std::shared_ptr<Node>>(c));
+      });
+    for (auto &thread : threads)
+      thread.join();
+    std::vector<int> lengths;
+    for (const auto &path : best_path_list)
+      lengths.push_back(static_cast<int>(path.size()));
+    best_path_list.clear(); // its paths hold no nodes
+    return {shared_Omega.load(), lengths};
+  }
+
   // Profiling lists mutex
   std::mutex profiling_lists_mutex;
 
-  // Synchronization barrier for parallel expansion
-  std::unique_ptr<SimpleBarrier> expansion_barrier;
-
   // Profiling related variables (aggregated from both searches)
-  std::chrono::high_resolution_clock::time_point start_time;
-  std::chrono::high_resolution_clock::time_point end_time;
   float successor_time;
   float goal_check_time;
   float overhead_time;
   float g_update_time;
+  float near_meet_time = 0;
+  float init_time = 0;
   int switches;
   int max_level_profile;
   std::vector<int> expansion_list;
   std::vector<float> cost_exp_list;
 
   BiIGHAStar(const py::dict &config, bool debug_ = false) : debug(debug_) {
+    for (const py::dict &section :
+         {config, config.contains("experiment_info_default")
+                      ? config["experiment_info_default"].cast<py::dict>()
+                      : py::dict()}) {
+      if (section.contains("bidirectional_mode")) {
+        const std::string mode = section["bidirectional_mode"].cast<std::string>();
+        if (mode != "deterministic" && mode != "fast")
+          throw std::invalid_argument("bidirectional_mode must be \"deterministic\" or \"fast\", got \"" + mode + "\"");
+        deterministic = mode == "deterministic";
+      }
+    }
     forward_search = new IGHAStar(config, debug_, 1);
     backward_search = new IGHAStar(config, debug_, -1);
   }
@@ -1221,6 +1368,38 @@ public:
     auto &LCR_table = is_forward ? forward_LCR_table : backward_LCR_table;
     // Add this node to the list (multiple nodes per cell allowed)
     LCR_table[LCR_idx].push_back({v->g, v});
+  }
+
+  // Drop the vertices this direction pruned at a level change from its LCR
+  // table, as combine_Q_v_and_prune drops them from Q_v and V, so they are
+  // freed. This leaves the search unchanged: a meet through a pruned vertex u
+  // costs at least f_u >= Omega (admissible heuristic), so NearMeet would
+  // reject it. The order of the remaining entries is kept.
+  void release_from_LCR_table(
+      bool is_forward, const std::vector<std::shared_ptr<Node>> &released) {
+    if (released.empty())
+      return;
+    igha::unordered_set<const Node *> gone;
+    igha::unordered_set<int> cells; // each cell is filtered once
+    for (const auto &node : released) {
+      gone.insert(node.get());
+      cells.insert(static_cast<int>(node->LCR_index));
+    }
+    std::lock_guard<std::mutex> lock(LCR_mutex);
+    auto &LCR_table = is_forward ? forward_LCR_table : backward_LCR_table;
+    for (int cell_idx : cells) {
+      auto it = LCR_table.find(cell_idx);
+      if (it == LCR_table.end())
+        continue;
+      auto &cell = it->second;
+      cell.erase(std::remove_if(cell.begin(), cell.end(),
+                                [&](const auto &entry) {
+                                  return gone.count(entry.second.get()) > 0;
+                                }),
+                 cell.end());
+      if (cell.empty())
+        LCR_table.erase(it);
+    }
   }
 
   // Check for near-meet with the other search direction
@@ -1369,8 +1548,7 @@ public:
   // Worker function for one search direction
   // Structure mirrors IGHAStar::search() with added synchronization and
   // near-meet detection
-  // Runs search_worker. If it throws, record the error and release the other thread: it may be waiting at the
-  // expansion barrier, and both loops stop once search_complete is set.
+  // Runs search_worker. If it throws, record the error; both loops stop once search_complete is set.
   void search_worker_guarded(IGHAStar *search, IGHAStar *other_search,
                              std::shared_ptr<Node> start_node,
                              std::shared_ptr<Node> goal_node,
@@ -1387,9 +1565,13 @@ public:
           worker_error = std::current_exception();
       }
       search_complete.store(true);
-      (is_forward ? forward_finished : backward_finished).store(true);
-      if (!(is_forward ? backward_finished : forward_finished).load())
-        expansion_barrier->arrive_and_notify();
+      {
+        // set the flag under turn_mutex: a waiter that has just checked it
+        // and is about to sleep would otherwise miss this wake-up
+        std::lock_guard<std::mutex> lock(turn_mutex);
+        (is_forward ? forward_finished : backward_finished).store(true);
+      }
+      turn_cv.notify_all();  // the other search may be waiting for this one's turn
     }
   }
 
@@ -1419,6 +1601,10 @@ public:
       log_stream.flush();
     }
     std::vector<std::shared_ptr<Node>> best_path_local;
+    // Thread-local so the two workers don't race on the shared clocks.
+    float local_goal = 0, local_succ = 0, local_insert = 0, local_nm = 0;
+    // Deterministic mode: hold the turn from here on, and hand it over at the top of every step.
+    take_turn(is_forward);
     // Outer loop: mirrors IGHAStar's outer while loop
     // while (expansion_counter < expansion_limit && (!Q_v.empty() or
     // !inactive_Q_v.empty()))
@@ -1437,20 +1623,17 @@ public:
       search->at_least_one_expansion = false;
       while (total_expansions.load() < expansion_limit &&
              !search_complete.load() && search->level <= level_limit) {
-        if (debug) {
-          log_stream << "arrive and wait" << std::endl;
-        }
-        // === SYNCHRONIZATION POINT: Wait for both threads before each
-        // expansion === If the other search has finished, skip barrier wait and
-        // continue
-        if (!other_finished.load()) {
-          expansion_barrier->arrive_and_wait();
-        }
+        // One step per turn: let the other search take its step, then wait for the turn to come back.
+        give_turn(is_forward);
+        take_turn(is_forward);
         if (debug) {
           log_stream << "check termination conditions" << std::endl;
         }
-        // Check termination conditions after synchronization
+        // Check termination conditions
         if (search_complete.load())
+          break;
+        // The other search may have used the last expansion while this one waited for its turn.
+        if (total_expansions.load() >= expansion_limit)
           break;
         if (my_finished.load() && other_finished.load()) {
           search_complete.store(true);
@@ -1478,8 +1661,8 @@ public:
           break;
         }
 
-        // Timing measurement start
-        start_time = std::chrono::high_resolution_clock::now();
+        // Per-thread clock: the two workers may run at the same time.
+        auto slot_t0 = std::chrono::high_resolution_clock::now();
         if (debug) {
           log_stream << "start time measurement" << std::endl;
         }
@@ -1522,24 +1705,13 @@ public:
           float new_cost = v->f;
 
           if (new_cost < shared_Omega.load()) {
-            if (debug) {
-              log_stream << "update Omega" << std::endl;
-            }
-            shared_Omega.store(new_cost);
-            search->Omega = new_cost;
-
-            if (debug) {
-              log_stream << "lock path mutex" << std::endl;
-            }
             best_path_local = search->reconstruct_path(start_node, v);
             if (not is_forward) {
               // reverse the best_path_local:
               std::reverse(best_path_local.begin(), best_path_local.end());
             }
-            {
-              std::lock_guard<std::mutex> lock(path_mutex);
-              best_path_list.push_back(best_path_local);
-            }
+            if (publish_better_path(new_cost, best_path_local))
+              search->Omega = new_cost;
             if (debug) {
               log_stream << "push best path" << std::endl;
 
@@ -1567,12 +1739,9 @@ public:
           }
           break; // exit inner loop after finding goal (mirrors IGHAStar)
         }
-        end_time = std::chrono::high_resolution_clock::now();
-        goal_check_time +=
-            std::chrono::duration<float, std::micro>(end_time - start_time)
-                .count();
+        local_goal += us_since(slot_t0);
 
-        start_time = std::chrono::high_resolution_clock::now();
+        slot_t0 = std::chrono::high_resolution_clock::now();
         // Generate successors - mirrors IGHAStar
         if (debug) {
           log_stream << "generate successors" << std::endl;
@@ -1584,17 +1753,15 @@ public:
             search->preemptive_enabled
                 ? search->expand_with_preemption(v, goal_node)
                 : search->env->Succ(v, goal_node);
-        end_time = std::chrono::high_resolution_clock::now();
-        successor_time +=
-            std::chrono::duration<float, std::micro>(end_time - start_time)
-                .count();
+        local_succ += us_since(slot_t0);
 
         search->expansion_counter++;
         int global_exp = total_expansions.fetch_add(1) + 1;
         v->expand_index = global_exp;
         search->at_least_one_expansion = true;
 
-        start_time = std::chrono::high_resolution_clock::now();
+        slot_t0 = std::chrono::high_resolution_clock::now();
+        float nm_at_loop = local_nm;
         // Process successors - mirrors IGHAStar
         for (auto &neighbor : neighbors) {
           bool tolerance_check =
@@ -1651,25 +1818,17 @@ public:
                          other_start_node, is_forward, log_stream);
             // technically, NearMeet is overloading the "NearMeet", as well as
             // getNearMeetCost
-            auto nm_end_time = std::chrono::high_resolution_clock::now();
-            // log it to log_stream:
+            float nm_us = us_since(nm_start_time);
+            local_nm += nm_us;
             if (debug) {
-              log_stream << "time for checking near meets: "
-                         << std::chrono::duration<float, std::micro>(
-                                nm_end_time - nm_start_time)
-                                .count()
+              log_stream << "time for checking near meets: " << nm_us
                          << " microseconds" << std::endl;
             }
-            if (found) {
-              {
-                std::lock_guard<std::mutex> lock(path_mutex);
-                best_path_list.push_back(connected_path);
-                shared_Omega.store(path_cost);
-                search->Omega = path_cost;
-              }
-            }
+            if (found && publish_better_path(path_cost, connected_path))
+              search->Omega = path_cost;
           }
         }
+        local_insert += us_since(slot_t0) - (local_nm - nm_at_loop);
         {
           std::lock_guard<std::mutex> lock(profiling_lists_mutex);
           cost_exp_list.push_back(shared_Omega.load());
@@ -1681,7 +1840,7 @@ public:
       }
       // Level change - mirrors IGHAStar's outer loop end
       // combine_Q_v_and_prune(); change_resolution_g_update(); Activate();
-      start_time = std::chrono::high_resolution_clock::now();
+      auto level_t0 = std::chrono::high_resolution_clock::now(); // per thread
       // set the search->Omega to the shared_Omega:
       search->Omega = shared_Omega.load();
       if (debug) {
@@ -1690,10 +1849,12 @@ public:
                    << " and inactive_Q_v size: " << search->inactive_Q_v.size()
                    << std::endl;
       }
-      search->combine_Q_v_and_prune();
+      std::vector<std::shared_ptr<Node>> released;
+      search->combine_Q_v_and_prune(&released);
+      release_from_LCR_table(is_forward, released);
       search->change_resolution_g_update();
       search->Activate();
-      end_time = std::chrono::high_resolution_clock::now();
+      const float level_us = us_since(level_t0);
       // not pruning seen right now because that might also require figuring out
       // the G_LCR and V_LCR
       if (debug) {
@@ -1702,10 +1863,8 @@ public:
       int total_nodes = search->Q_v.size() + search->inactive_Q_v.size() +
                         search->Seen.size();
       if (total_nodes > 0) {
-        overhead_time +=
-            std::chrono::duration<float, std::micro>(end_time - start_time)
-                .count() /
-            total_nodes;
+        std::lock_guard<std::mutex> lock(profiling_lists_mutex);
+        overhead_time += level_us / total_nodes;
       }
       // Check if search is exhausted
       if (debug) {
@@ -1720,15 +1879,15 @@ public:
                      << " and inactive_Q_v size: "
                      << search->inactive_Q_v.size() << std::endl;
         }
-        // Release barrier so other thread can continue if it's waiting
-        if (!other_finished.load()) {
-          expansion_barrier->arrive_and_notify();
-        }
         break;
       }
-      switches++;
-      max_level_profile = std::max(max_level_profile, search->level);
-      expansion_list.push_back(total_expansions.load());
+      {
+        // shared with the other search, which in fast mode runs at the same time
+        std::lock_guard<std::mutex> lock(profiling_lists_mutex);
+        switches++;
+        max_level_profile = std::max(max_level_profile, search->level);
+        expansion_list.push_back(total_expansions.load());
+      }
       // if running naive:
       if (debug) {
         log_stream << "check if running naive" << std::endl;
@@ -1748,26 +1907,30 @@ public:
     if (debug) {
       log_stream << "exit outer loop" << std::endl;
     }
-    // Signal that this search is done
+    {
+      std::lock_guard<std::mutex> lock(profiling_lists_mutex);
+      goal_check_time += local_goal;
+      successor_time += local_succ;
+      g_update_time += local_insert;
+      near_meet_time += local_nm;
+    }
+    // Signal that this search is done, then release the other search if it waits for this one's turn
     my_finished.store(true);
+    give_turn(is_forward);
     if (debug) {
       // print the average successor time at this point:
       log_stream << "average successor time: "
                  << successor_time / total_expansions.load() << std::endl;
-    }
-    // Release barrier one final time so other thread can continue if it's
-    // waiting
-    if (!other_finished.load()) {
-      expansion_barrier->arrive_and_notify();
     }
   }
 
   void search(float *start, float *goal, int expansion_limit,
               int hysteresis_threshold, bool ignore_goal_validity = false) {
     // measure time spent before starting search:
-    start_time = std::chrono::high_resolution_clock::now();
+    const auto init_t0 = std::chrono::high_resolution_clock::now();
     // Reset state
     shared_Omega.store(1e5f);
+    turn = 0;
     total_expansions.store(0);
     search_complete.store(false);
     worker_error = nullptr;
@@ -1783,6 +1946,8 @@ public:
     goal_check_time = 0;
     overhead_time = 0;
     g_update_time = 0;
+    near_meet_time = 0;
+    init_time = 0;
     switches = 0;
     max_level_profile = 0;
     expansion_list.clear();
@@ -1836,9 +2001,6 @@ public:
     reset_LCR_table(forward_search, forward_start);
     reset_LCR_table(backward_search, backward_start);
 
-    // Create barrier for 2 threads
-    expansion_barrier = std::make_unique<SimpleBarrier>(2);
-
     // run naive if hysteresis_threshold is negative:
     if (hysteresis_threshold < 0) {
       forward_search->run_naive = true;
@@ -1872,6 +2034,12 @@ public:
         backward_log.flush();
       }
     }
+    // Timed before the workers start, so nothing here races with them.
+    init_time = us_since(init_t0);
+    if (debug) {
+      std::cout << "Initialization time: " << init_time << " microseconds"
+                << std::endl;
+    }
     // Launch parallel search threads with log streams
     std::thread forward_thread(
         &BiIGHAStar::search_worker_guarded, this, forward_search, backward_search,
@@ -1882,13 +2050,6 @@ public:
         &BiIGHAStar::search_worker_guarded, this, backward_search, forward_search,
         backward_start, backward_goal, forward_start, expansion_limit,
         hysteresis_threshold, false, std::ref(backward_log));
-    end_time = std::chrono::high_resolution_clock::now();
-    float initialization_time =
-        std::chrono::duration<float, std::micro>(end_time - start_time).count();
-    if (debug) {
-      std::cout << "Initialization time: " << initialization_time
-                << " microseconds" << std::endl;
-    }
     // Set thread affinity to ensure threads run on different CPU cores for true
     // parallelism
 #ifdef __linux__
@@ -1934,14 +2095,17 @@ public:
                       torch::Tensor world_tensor, int expansion_limit,
                       int hysteresis_threshold,
                       bool ignore_goal_validity = false) {
+    auto world_t0 = std::chrono::high_resolution_clock::now();
     forward_search->env->set_world(world_tensor);
     backward_search->env->set_world(world_tensor);
+    float world_us = us_since(world_t0);
 
     auto start = start_tensor.contiguous().data_ptr<float>();
     auto goal = goal_tensor.contiguous().data_ptr<float>();
 
     search(start, goal, expansion_limit, hysteresis_threshold,
            ignore_goal_validity);
+    init_time += world_us;
 
     // TODO: same post-search pass as IGHAStar::search_adapter. When the search
     // stops, goal-check vertices that were generated but not popped (active,
@@ -2015,6 +2179,17 @@ public:
   int get_total_expansions() { return total_expansions.load(); }
 
   float get_best_cost() { return shared_Omega.load(); }
+
+  // Test hook: IGHAStar::watch_pruned / live_pruned for both directions.
+  void set_watch_pruned(bool watch) {
+    forward_search->watch_pruned = watch;
+    backward_search->watch_pruned = watch;
+  }
+  std::pair<int, int> live_pruned() const {
+    auto f = forward_search->live_pruned(best_path_list);
+    auto b = backward_search->live_pruned(best_path_list);
+    return {f.first + b.first, f.second + b.second};
+  }
 
   // Total vertices expanded preemptively across both search directions.
   long get_preemptive_expansions() {
@@ -2101,6 +2276,21 @@ public:
                            max_level_profile, total_Q_v_size, total_exp,
                            expansion_list, cost_exp_list);
   }
+
+  // Extra per-expansion timers in microseconds, summed over both directions.
+  py::dict get_time_breakdown() {
+    float n = std::max(total_expansions.load(), 1);
+    auto both = [&](float IGHAStar::*t) {
+      return (forward_search->*t + backward_search->*t) / n;
+    };
+    py::dict d;
+    d["near_meet"] = near_meet_time / n;
+    d["level_combine"] = both(&IGHAStar::level_combine_time);
+    d["level_resolution"] = both(&IGHAStar::level_resolution_time);
+    d["level_activate"] = both(&IGHAStar::level_activate_time);
+    d["setup"] = init_time / n;
+    return d;
+  }
 };
 
 // PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -2130,12 +2320,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_best_path", &IGHAStar::get_best_path)
       .def("get_best_path_with_controls", &IGHAStar::get_best_path_with_controls)
       .def("get_profiler_info", &IGHAStar::get_profiler_info)
+      .def("get_time_breakdown", &IGHAStar::get_time_breakdown)
       .def("get_preemptive_expansions",
            &IGHAStar::get_preemptive_expansions)
       .def("get_preemptive_hits", &IGHAStar::get_preemptive_hits)
       .def("get_level_history", &IGHAStar::get_level_history)
       .def("get_first_goal_level", &IGHAStar::get_first_goal_level)
       .def("get_search_tree", &IGHAStar::get_search_tree)
+      // test hooks (tests/unit/planner/test_pruned_vertices_freed.py)
+      .def("_watch_pruned",
+           [](IGHAStar &self, bool watch) { self.watch_pruned = watch; })
+      .def("_live_pruned",
+           [](const IGHAStar &self) { return self.live_pruned(self.best_path_list); })
       .def("record_solution_trajectory",
            [](IGHAStar &self) {
              const float *goal_pose = self.goal_node_saved
@@ -2181,7 +2377,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_total_expansions", &BiIGHAStar::get_total_expansions)
       .def("get_best_cost", &BiIGHAStar::get_best_cost)
       .def("get_profiler_info", &BiIGHAStar::get_profiler_info)
+      .def("get_time_breakdown", &BiIGHAStar::get_time_breakdown)
       .def("get_preemptive_expansions",
            &BiIGHAStar::get_preemptive_expansions)
-      .def("get_search_tree", &BiIGHAStar::get_search_tree);
+      .def("get_search_tree", &BiIGHAStar::get_search_tree)
+      // test hooks (tests/unit/planner/test_pruned_vertices_freed.py)
+      .def("_watch_pruned", &BiIGHAStar::set_watch_pruned)
+      .def("_live_pruned", &BiIGHAStar::live_pruned)
+      // test hook (tests/unit/planner/test_bi_publish_race.py); clears the result
+      .def("_stress_publish_better_path",
+           &BiIGHAStar::stress_publish_better_path, py::arg("n_threads"),
+           py::arg("n_costs"), py::call_guard<py::gil_scoped_release>());
 }

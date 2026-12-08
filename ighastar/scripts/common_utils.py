@@ -43,6 +43,16 @@ def cuda_cflags(*extra: str) -> List[str]:
     return ["-O3", "--use_fast_math", CUDA_CXX_STD_FLAG, *extra]
 
 
+def kernel_cflags(node_info: Dict[str, Any]) -> List[str]:
+    """Compile-time constants for an external environment's kernels.
+
+    -DIGHASTAR_TIMESTEPS=node_info.timesteps lets a kernel unroll its rollout
+    loop (Navigation_dynamics_models_cuda's load_model.py needs it). IGHAStar's
+    own kernels do not read it.
+    """
+    return [f"-DIGHASTAR_TIMESTEPS={int(node_info['timesteps'])}"]
+
+
 def _ext_load(*, name: str, sources: Sequence[str], **kwargs: Any) -> Any:
     """``cpp_extension.load`` with Jetson/Docker .so reuse when enabled."""
     from ighastar.scripts.ext_cache import load_extension
