@@ -4,6 +4,7 @@
 // Do not compile this file as a separate translation unit.
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -66,7 +67,12 @@ std::shared_ptr<SearchTree> export_search_tree(
   }
 
   const int64_t N = static_cast<int64_t>(nodes.size());
-  const int T = timesteps;
+  // PUSHT_SKIP_EDGES: poses and parents only. A 100-tick tree copies another
+  // full edge per node, and that second copy does not fit at 600k expansions.
+  // The exported edge length is then 0, so the edges, edge_controls and
+  // intermediate_times getters see shapes that match their empty storage.
+  const bool keep_edges = std::getenv("PUSHT_SKIP_EDGES") == nullptr;
+  const int T = keep_edges ? timesteps : 0;
   tree->num_nodes = N;
   tree->timesteps = T;
   tree->poses.resize(N * n_dims);
@@ -81,9 +87,10 @@ std::shared_ptr<SearchTree> export_search_tree(
   tree->expand_index.resize(N);
   tree->has_edge.assign(N, 0);
   tree->has_times.assign(N, 0);
-  tree->edges.assign(static_cast<size_t>(N) * T * n_dims, 0.f);
-  tree->edge_controls.assign(static_cast<size_t>(N) * T * n_cont, 0.f);
-  tree->intermediate_times.assign(static_cast<size_t>(N) * T, 0.f);
+  const size_t edge_n = static_cast<size_t>(N) * T;
+  tree->edges.assign(edge_n * n_dims, 0.f);
+  tree->edge_controls.assign(edge_n * n_cont, 0.f);
+  tree->intermediate_times.assign(edge_n, 0.f);
   for (int64_t i = 0; i < N; i++) {
     const Node &node = *nodes[i];
     std::copy(node.pose, node.pose + n_dims, tree->poses.begin() + i * n_dims);

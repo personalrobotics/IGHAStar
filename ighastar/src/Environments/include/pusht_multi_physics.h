@@ -45,6 +45,10 @@ constexpr int kMaxWalls = 32;
 constexpr int kMaxCutSegs = kMaxWalls;
 constexpr float kBoxLo = 5.f;
 constexpr float kBoxHi = 506.f;
+// The pusher has mass and is driven through a force-capped joint, so it stalls when it jams a T against a wall
+// instead of pushing it through (a kinematic pusher has infinite force).
+constexpr cpFloat kAgentMass = 1.0;  // the T's mass. The joint's cap is each environment's max_agent_force,
+                                     // passed down through step_from_snapshot (no shared state between planners).
 
 // One interior segment. Endpoints are pixels, same frame as the tee pose.
 struct WallSpec {
@@ -68,11 +72,15 @@ inline int tee_vel(int i) {
 struct World {
   cpSpace *space = nullptr;
   cpBody *agent[kNumAgents] = {};
+  cpBody *control[kNumAgents] = {};          // kinematic reference the pusher follows
+  cpConstraint *drive[kNumAgents] = {};      // pivot joint control -> pusher, force-capped
   cpBody *tee[kNumTees] = {};
   cpShape *agent_shape[kNumAgents] = {};
   cpShape *tee_shape[kNumTees][2] = {};
   cpShape *wall[4] = {};
   int n_walls = 0;
+  cpShape *backstop[4] = {};  // the solid boxes behind the box walls (static body; freed with it)
+  int n_backstop = 0;
   cpShape *cut[kMaxCutSegs] = {};
   int n_cut = 0;
   cpFloat max_penetration = 0.0;
@@ -156,7 +164,7 @@ inline void add_cut_wall(World &w, WallSpec spec) {
 
 // include_right_wall false: gap at x=506 (clear). true: closed box (rearrange).
 inline World make_world(const WallSpec *walls, int n_walls,
-                        bool include_right_wall = false) {
+                        bool include_right_wall = false, cpFloat pusher_force_cap = INFINITY) {
   World w;
   w.space = cpSpaceNew();
   cpSpaceSetGravity(w.space, cpvzero);
@@ -170,14 +178,34 @@ inline World make_world(const WallSpec *walls, int n_walls,
     w.wall[3] = add_segment(w.space, cpv(kBoxHi, kBoxLo), cpv(kBoxHi, kBoxHi), 2);
     w.n_walls = 4;
   }
+  {  // a static box behind each box wall: a T forced past a segment is pushed back in
+    constexpr cpFloat D = 1000.0;
+    const cpFloat right = include_right_wall ? kBoxHi + D : kBoxHi;
+    cpBB boxes[4] = {cpBBNew(kBoxLo - D, kBoxLo - D, kBoxLo, kBoxHi + D),
+                     cpBBNew(kBoxLo - D, kBoxLo - D, right, kBoxLo),
+                     cpBBNew(kBoxLo - D, kBoxHi, right, kBoxHi + D),
+                     cpBBNew(kBoxHi, kBoxLo - D, kBoxHi + D, kBoxHi + D)};
+    // No right-hand box when the right wall is open (clear): a T leaves through the gap.
+    for (int k = 0; k < (include_right_wall ? 4 : 3); k++) {
+      cpShape *box = cpBoxShapeNew2(cpSpaceGetStaticBody(w.space), boxes[k], 0.0);
+      cpShapeSetFriction(box, kShapeFriction);
+      cpSpaceAddShape(w.space, box);
+      w.backstop[w.n_backstop++] = box;
+    }
+  }
   if (n_walls > kMaxWalls)
     throw std::runtime_error("pusht_multi: too many wall segments");
   for (int i = 0; i < n_walls; i++)
     add_cut_wall(w, walls[i]);
 
   for (int i = 0; i < kNumAgents; i++) {
-    w.agent[i] = cpBodyNewKinematic();
+    w.agent[i] = cpBodyNew(kAgentMass, INFINITY);
     cpSpaceAddBody(w.space, w.agent[i]);
+    w.control[i] = cpBodyNewKinematic();
+    cpSpaceAddBody(w.space, w.control[i]);
+    w.drive[i] = cpPivotJointNew2(w.control[i], w.agent[i], cpvzero, cpvzero);
+    cpConstraintSetMaxForce(w.drive[i], pusher_force_cap);
+    cpSpaceAddConstraint(w.space, w.drive[i]);
     w.agent_shape[i] = cpCircleShapeNew(w.agent[i], kAgentRadius, cpvzero);
     cpShapeSetFriction(w.agent_shape[i], kShapeFriction);
     cpShapeSetCollisionType(w.agent_shape[i], kTypeDynamic);
@@ -204,6 +232,12 @@ inline void destroy_world(World &w) {
   for (int i = 0; i < kNumTees; i++)
     cpBodyEachShape(w.tee[i], shape_free, w.space);
   cpBodyEachShape(cpSpaceGetStaticBody(w.space), shape_free, w.space);
+  for (int i = 0; i < kNumAgents; i++) {
+    cpSpaceRemoveConstraint(w.space, w.drive[i]);
+    cpConstraintFree(w.drive[i]);
+    cpSpaceRemoveBody(w.space, w.control[i]);
+    cpBodyFree(w.control[i]);
+  }
   for (int i = 0; i < kNumAgents; i++)
     cpSpaceRemoveBody(w.space, w.agent[i]);
   for (int i = 0; i < kNumTees; i++)
@@ -217,9 +251,9 @@ inline void destroy_world(World &w) {
 }
 
 inline void remake_world(World &w, const WallSpec *walls, int n_walls,
-                         bool include_right_wall = false) {
+                         bool include_right_wall = false, cpFloat pusher_force_cap = INFINITY) {
   destroy_world(w);
-  w = make_world(walls, n_walls, include_right_wall);
+  w = make_world(walls, n_walls, include_right_wall, pusher_force_cap);
 }
 
 inline void zero_accums(cpBody *body) {
@@ -227,9 +261,11 @@ inline void zero_accums(cpBody *body) {
   cpBodySetTorque(body, 0.0);
 }
 
+// pusher_force_cap only matters to a world that is stepped (step_from_snapshot passes the environment's).
 inline void load_snapshot(World &w, const float *s, const WallSpec *walls,
-                          int n_walls, bool include_right_wall = false) {
-  remake_world(w, walls, n_walls, include_right_wall);
+                          int n_walls, bool include_right_wall = false,
+                          cpFloat pusher_force_cap = INFINITY) {
+  remake_world(w, walls, n_walls, include_right_wall, pusher_force_cap);
   install_handlers(w);
   for (int i = 0; i < kNumAgents; i++) {
     const int p = agent_pose(i);
@@ -237,6 +273,8 @@ inline void load_snapshot(World &w, const float *s, const WallSpec *walls,
     zero_accums(w.agent[i]);
     cpBodySetVelocity(w.agent[i], cpv(s[v], s[v + 1]));
     cpBodySetPosition(w.agent[i], cpv(s[p], s[p + 1]));
+    cpBodySetVelocity(w.control[i], cpv(s[v], s[v + 1]));
+    cpBodySetPosition(w.control[i], cpv(s[p], s[p + 1]));
   }
   for (int i = 0; i < kNumTees; i++) {
     const int p = tee_pose(i);
@@ -372,17 +410,16 @@ inline void control_step(World &w, const float *target, int n_substeps,
                          cpFloat max_agent_vel) {
   for (int step = 0; step < n_substeps; ++step) {
     for (int i = 0; i < kNumAgents; i++) {
-      const cpVect pos = cpBodyGetPosition(w.agent[i]);
-      const cpVect vel = cpBodyGetVelocity(w.agent[i]);
+      const cpVect pos = cpBodyGetPosition(w.control[i]);
+      const cpVect vel = cpBodyGetVelocity(w.control[i]);
       const cpFloat ax = target[2 * i];
       const cpFloat ay = target[2 * i + 1];
       const cpVect acc = cpv(kP * (ax - pos.x) + kV * (0.0 - vel.x),
                              kP * (ay - pos.y) + kV * (0.0 - vel.y));
-      cpBodySetVelocity(w.agent[i], cpv(vel.x + acc.x * kDt, vel.y + acc.y * kDt));
-      clamp_body_speed(w.agent[i], max_agent_vel);
+      cpBodySetVelocity(w.control[i], cpv(vel.x + acc.x * kDt, vel.y + acc.y * kDt));
+      clamp_body_speed(w.control[i], max_agent_vel);
     }
     cpSpaceStep(w.space, kDt);
-    keep_agents_out_of_walls(w);
   }
 }
 
@@ -491,6 +528,10 @@ inline bool overlaps_forbidden(const float *s, const WallSpec *walls, int n_wall
       if (shapes_overlap(w.agent_shape[a], w.cut[i], allowed))
         return true;
     }
+    for (int i = 0; i < w.n_backstop; i++) {
+      if (shapes_overlap(w.agent_shape[a], w.backstop[i], allowed))
+        return true;
+    }
     for (int b = a + 1; b < kNumAgents; b++) {
       if (shapes_overlap(w.agent_shape[a], w.agent_shape[b], allowed))
         return true;
@@ -509,6 +550,11 @@ inline bool overlaps_forbidden(const float *s, const WallSpec *walls, int n_wall
       }
       for (int i = 0; i < w.n_cut; i++) {
         if (shape_hits_segment(sh, w.cut[i], allowed))
+          return true;
+      }
+      // A T entirely past a wall misses its segment but lies inside the box behind it.
+      for (int i = 0; i < w.n_backstop; i++) {
+        if (shapes_overlap(sh, w.backstop[i], allowed))
           return true;
       }
     }
@@ -544,28 +590,32 @@ inline bool agents_unresolved(World &w) {
 
 inline void step_from_snapshot(const float *state_in, const float *target,
                                float *state_out, int n_substeps, float *intermediates,
-                               cpFloat max_agent_vel, float *out_pen_increase,
-                               float *out_peak_force, const WallSpec *walls,
-                               int n_walls, bool include_right_wall = false) {
+                               cpFloat max_agent_vel, cpFloat max_agent_force,
+                               float *out_pen_increase, float *out_peak_force,
+                               const WallSpec *walls, int n_walls,
+                               bool include_right_wall = false) {
   thread_local World w{};
-  load_snapshot(w, state_in, walls, n_walls, include_right_wall);
-  for (int i = 0; i < kNumAgents; i++)
+  load_snapshot(w, state_in, walls, n_walls, include_right_wall, max_agent_force);
+  for (int i = 0; i < kNumAgents; i++) {
     clamp_body_speed(w.agent[i], max_agent_vel);
+    clamp_body_speed(w.control[i], max_agent_vel);
+  }
 
   w.max_penetration = 0.0;
   w.max_agent_force = 0.0;
   cpSpaceStep(w.space, kDt);
   const cpFloat pen0 = w.max_penetration;
 
-  load_snapshot(w, state_in, walls, n_walls, include_right_wall);
-  for (int i = 0; i < kNumAgents; i++)
+  load_snapshot(w, state_in, walls, n_walls, include_right_wall, max_agent_force);
+  for (int i = 0; i < kNumAgents; i++) {
     clamp_body_speed(w.agent[i], max_agent_vel);
+    clamp_body_speed(w.control[i], max_agent_vel);
+  }
   w.max_penetration = 0.0;
   w.max_agent_force = 0.0;
-  bool stuck = false;
+  bool stuck = false;  // never set: the pusher collides with the walls itself
   for (int i = 0; i < n_substeps; ++i) {
     control_step(w, target, 1, max_agent_vel);
-    stuck = stuck || agents_unresolved(w);
     if (intermediates)
       get_state(w, intermediates + i * kStateDim);
   }

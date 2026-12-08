@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <pusht_qs.h>
+#include "pusht_goal.h"
 #include "lazy_index.h"
 
 using namespace std;
@@ -52,6 +53,7 @@ class Environment {
   int n_substeps;
   int n_directions;
   float epsilon[n_dims];
+  bool goal_at_rest = false;  // node_info goal_at_rest: the goal test also needs the block at rest
   float workspace_lo, workspace_hi;
   std::vector<float> action_radii;
   float edge_cost;
@@ -141,6 +143,7 @@ public:
       tolerance[i] = (i < (int)tol.size()) ? tol[i] : tol.back();
       epsilon[i] = (i < (int)eps.size()) ? eps[i] : eps.back();
     }
+    goal_at_rest = info.contains("goal_at_rest") && info["goal_at_rest"].cast<bool>();
     if (info.contains("LCR")) {
       auto lcr = as_fvec(info["LCR"]);
       for (int i = 0; i < n_dims; i++)
@@ -262,17 +265,10 @@ public:
     return sampling::default_sample_goals(this, std::move(start), std::move(goal));
   }
 
+  // The same predicate as pusht.h (pusht_goal::reached_goal): pose-only unless goal_at_rest.
   bool reached_goal_region(std::shared_ptr<Node> v,
                            std::shared_ptr<Node> goal) {
-    float dx = v->pose[2] - goal->pose[2];
-    float dy = v->pose[3] - goal->pose[3];
-    float dth = v->pose[4] - goal->pose[4];
-    while (dth > float(M_PI))
-      dth -= 2.f * float(M_PI);
-    while (dth < -float(M_PI))
-      dth += 2.f * float(M_PI);
-    return std::fabs(dx) < epsilon[2] && std::fabs(dy) < epsilon[3] &&
-           std::fabs(dth) < epsilon[4];
+    return pusht_goal::reached_goal(v->pose, goal->pose, epsilon, goal_at_rest);
   }
 
   bool in_workspace(float *pose) {
