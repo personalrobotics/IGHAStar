@@ -79,6 +79,8 @@ struct World {
   cpShape *tee_shape[kNumTees][2] = {};
   cpShape *wall[4] = {};
   int n_walls = 0;
+  cpShape *backstop[4] = {};  // the solid boxes behind the box walls (static body; freed with it)
+  int n_backstop = 0;
   cpShape *cut[kMaxCutSegs] = {};
   int n_cut = 0;
   cpFloat max_penetration = 0.0;
@@ -183,10 +185,12 @@ inline World make_world(const WallSpec *walls, int n_walls,
                      cpBBNew(kBoxLo - D, kBoxLo - D, right, kBoxLo),
                      cpBBNew(kBoxLo - D, kBoxHi, right, kBoxHi + D),
                      cpBBNew(kBoxHi, kBoxLo - D, kBoxHi + D, kBoxHi + D)};
+    // No right-hand box when the right wall is open (clear): a T leaves through the gap.
     for (int k = 0; k < (include_right_wall ? 4 : 3); k++) {
       cpShape *box = cpBoxShapeNew2(cpSpaceGetStaticBody(w.space), boxes[k], 0.0);
       cpShapeSetFriction(box, kShapeFriction);
       cpSpaceAddShape(w.space, box);
+      w.backstop[w.n_backstop++] = box;
     }
   }
   if (n_walls > kMaxWalls)
@@ -524,6 +528,10 @@ inline bool overlaps_forbidden(const float *s, const WallSpec *walls, int n_wall
       if (shapes_overlap(w.agent_shape[a], w.cut[i], allowed))
         return true;
     }
+    for (int i = 0; i < w.n_backstop; i++) {
+      if (shapes_overlap(w.agent_shape[a], w.backstop[i], allowed))
+        return true;
+    }
     for (int b = a + 1; b < kNumAgents; b++) {
       if (shapes_overlap(w.agent_shape[a], w.agent_shape[b], allowed))
         return true;
@@ -542,6 +550,11 @@ inline bool overlaps_forbidden(const float *s, const WallSpec *walls, int n_wall
       }
       for (int i = 0; i < w.n_cut; i++) {
         if (shape_hits_segment(sh, w.cut[i], allowed))
+          return true;
+      }
+      // A T entirely past a wall misses its segment but lies inside the box behind it.
+      for (int i = 0; i < w.n_backstop; i++) {
+        if (shapes_overlap(sh, w.backstop[i], allowed))
           return true;
       }
     }
