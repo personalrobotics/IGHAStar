@@ -2,8 +2,7 @@
 """search(..., progress=fn, progress_every_s=...) reports progress and only observes.
 
 Two builds: "simple" holds the GIL during search, "generic_torch" is built with
-IGHASTAR_RELEASES_GIL. "pusht" (IGHAStar only) is the long Chipmunk Push-T search
-the callback was made for (mj_pusht's demonstration searches). Both planners: in BiIGHAStar a search thread makes the
+IGHASTAR_RELEASES_GIL. "pusht" (IGHAStar only) is a long Chipmunk Push-T search. Both planners: in BiIGHAStar a search thread makes the
 reports, and the final report is made on the caller's thread.
 """
 import copy
