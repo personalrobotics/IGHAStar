@@ -66,9 +66,10 @@ public:
   //   returns. A report during the search gives up if another one holds it
   //   (in BiIGHAStar fast mode both threads can get here at once).
   // - The interval is counted from when fn is called: the time is checked
-  //   again after the GIL is taken, which can wait on other Python threads.
-  //   So two calls during the search are at least every_s apart. The final
-  //   report is always made.
+  //   again after the GIL is taken, which can wait on other Python threads,
+  //   and the next report time is set after fill, which can take a varying
+  //   time (an environment's progress()). So two calls during the search are
+  //   at least every_s apart. The final report is always made.
   template <class Fill> void report(bool final, Fill &&fill) {
     std::unique_lock<std::mutex> lock(busy_, std::defer_lock);
     if (final)
@@ -76,14 +77,14 @@ public:
     else if (!lock.try_lock())
       return;
     py::gil_scoped_acquire gil; // a no-op if this thread holds it
-    if (!final) {
-      const auto now = clock::now().time_since_epoch().count();
-      if (now < next_.load(std::memory_order_relaxed))
-        return; // a report went out while this one waited
-      next_.store(now + every_, std::memory_order_relaxed);
-    }
+    if (!final && clock::now().time_since_epoch().count() <
+                      next_.load(std::memory_order_relaxed))
+      return; // a report went out while this one waited
     py::dict d;
     fill(d);
+    if (!final) // busy_ is held, so no other report runs between the check and here
+      next_.store(clock::now().time_since_epoch().count() + every_,
+                  std::memory_order_relaxed);
     const py::handle fn(fn_);
     fn(d);
   }
