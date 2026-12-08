@@ -2,10 +2,12 @@
 """search(..., progress=fn, progress_every_s=...) reports progress and only observes.
 
 Two builds: "simple" holds the GIL during search, "generic_torch" is built with
-IGHASTAR_RELEASES_GIL. Both planners: in BiIGHAStar a search thread makes the
+IGHASTAR_RELEASES_GIL. "pusht" (IGHAStar only) is the long Chipmunk Push-T search
+the callback was made for (mj_pusht's demonstration searches). Both planners: in BiIGHAStar a search thread makes the
 reports, and the final report is made on the caller's thread.
 """
 import copy
+import os
 import pathlib
 import sys
 import threading
@@ -24,11 +26,24 @@ import generic_problems as gp  # noqa: E402
 from ighastar.scripts.common_utils import create_planner  # noqa: E402
 
 SIMPLE_MAP = STANDALONE / "Maps/generated_maps/multi_bottleneck/17_512.png"
-CASES = [(b, bi) for b in ("simple", "generic_torch") for bi in (False, True)]
+CHIPMUNK = pathlib.Path(os.environ.get("PUSHT_CHIPMUNK_DIR") or REPO.parent / "pusht_ext" / "Chipmunk2D")
+# pusht has no backward search
+CASES = [(b, bi) for b in ("simple", "generic_torch") for bi in (False, True)] + [("pusht", False)]
 
 
 def _problem(build, bidirectional, mode=None):
     """(planner, args): planner.search(*args) solves a problem that changes level many times."""
+    if build == "pusht":
+        if not (CHIPMUNK / "include" / "chipmunk" / "chipmunk.h").is_file():
+            pytest.skip("Chipmunk2D is not on this machine")
+        with open(STANDALONE / "Configs" / "pusht.yml") as f:
+            cfg = copy.deepcopy(yaml.safe_load(f))
+        # The cross-process determinism test's Push-T problem: 8000 expansions, 3 level switches, the first
+        # solution at expansion 7521.
+        start = torch.tensor([131.0, 258.0, 345.82956, 281.74796, 6.1006074, 0, 0, 0, 0, 0])
+        goal = torch.zeros(10)
+        goal[2:5] = torch.tensor([256.0, 256.0, torch.pi / 4])
+        return create_planner(cfg, bidirectional=False), (start, goal, torch.zeros(1), 8000, 40, False)
     if build == "simple":
         if not SIMPLE_MAP.is_file():
             pytest.skip("simple map is not on this machine")
