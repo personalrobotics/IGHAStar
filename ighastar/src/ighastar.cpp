@@ -1083,6 +1083,33 @@ public:
   std::mutex worker_error_mutex;
   std::atomic<bool> backward_finished{false};
 
+  // bidirectional_mode (config, top level or experiment_info_default):
+  //   "deterministic" (default): the two searches take turns, one step (an expansion, or a level change) each,
+  //     forward first. Nothing in one search runs while the other's step runs, so the result, the cost trace and
+  //     the expansion list are the same every run (with the samplers seeded: goal_sampling_config.seed).
+  //   "fast": both searches run at once with no synchronization; faster, but run-to-run results can differ.
+  bool deterministic = true;
+  std::mutex turn_mutex;
+  std::condition_variable turn_cv;
+  int turn = 0;  // 0: the forward search may step, 1: the backward search may step
+  // Wait until it is this search's turn, or the other search has finished (then nobody hands the turn back).
+  void take_turn(bool is_forward) {
+    if (!deterministic)
+      return;
+    std::unique_lock<std::mutex> lock(turn_mutex);
+    const std::atomic<bool> &other_done = is_forward ? backward_finished : forward_finished;
+    turn_cv.wait(lock, [&] { return turn == (is_forward ? 0 : 1) || other_done.load(); });
+  }
+  void give_turn(bool is_forward) {
+    if (!deterministic)
+      return;
+    {
+      std::lock_guard<std::mutex> lock(turn_mutex);
+      turn = is_forward ? 1 : 0;
+    }
+    turn_cv.notify_all();
+  }
+
   // LCR_table data structures for near-meet detection (protected by LCR_mutex)
   // Each LCR_table cell stores a list of (g-value, node) pairs for multiple
   // vertices
@@ -1116,6 +1143,17 @@ public:
   std::vector<float> cost_exp_list;
 
   BiIGHAStar(const py::dict &config, bool debug_ = false) : debug(debug_) {
+    for (const py::dict &section :
+         {config, config.contains("experiment_info_default")
+                      ? config["experiment_info_default"].cast<py::dict>()
+                      : py::dict()}) {
+      if (section.contains("bidirectional_mode")) {
+        const std::string mode = section["bidirectional_mode"].cast<std::string>();
+        if (mode != "deterministic" && mode != "fast")
+          throw std::invalid_argument("bidirectional_mode must be \"deterministic\" or \"fast\", got \"" + mode + "\"");
+        deterministic = mode == "deterministic";
+      }
+    }
     forward_search = new IGHAStar(config, debug_, 1);
     backward_search = new IGHAStar(config, debug_, -1);
   }
@@ -1388,6 +1426,7 @@ public:
       }
       search_complete.store(true);
       (is_forward ? forward_finished : backward_finished).store(true);
+      turn_cv.notify_all();  // the other search may be waiting for this one's turn
     }
   }
 
@@ -1419,6 +1458,8 @@ public:
     std::vector<std::shared_ptr<Node>> best_path_local;
     // Thread-local so the two workers don't race on the shared clocks.
     float local_goal = 0, local_succ = 0, local_insert = 0, local_nm = 0;
+    // Deterministic mode: hold the turn from here on, and hand it over at the top of every step.
+    take_turn(is_forward);
     // Outer loop: mirrors IGHAStar's outer while loop
     // while (expansion_counter < expansion_limit && (!Q_v.empty() or
     // !inactive_Q_v.empty()))
@@ -1437,6 +1478,9 @@ public:
       search->at_least_one_expansion = false;
       while (total_expansions.load() < expansion_limit &&
              !search_complete.load() && search->level <= level_limit) {
+        // One step per turn: let the other search take its step, then wait for the turn to come back.
+        give_turn(is_forward);
+        take_turn(is_forward);
         if (debug) {
           log_stream << "check termination conditions" << std::endl;
         }
@@ -1735,8 +1779,9 @@ public:
       g_update_time += local_insert;
       near_meet_time += local_nm;
     }
-    // Signal that this search is done
+    // Signal that this search is done, then release the other search if it waits for this one's turn
     my_finished.store(true);
+    give_turn(is_forward);
     if (debug) {
       // print the average successor time at this point:
       log_stream << "average successor time: "
@@ -1750,6 +1795,7 @@ public:
     start_time = std::chrono::high_resolution_clock::now();
     // Reset state
     shared_Omega.store(1e5f);
+    turn = 0;
     total_expansions.store(0);
     search_complete.store(false);
     worker_error = nullptr;

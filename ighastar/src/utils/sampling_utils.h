@@ -33,6 +33,9 @@ struct SamplingConfig {
 
   // Sampling standard deviations for each dimension
   const float *sampling_sigma; // size: n_dims
+
+  // Seed of the sampler, so the same call gives the same samples every run
+  unsigned int seed = 0;
 };
 
 // Check if a dimension is angular
@@ -92,8 +95,7 @@ sample_states_around_pose(const float *center_pose,
   std::vector<std::vector<float>> valid_samples;
   std::vector<std::vector<float>> all_samples;
 
-  std::random_device rd;
-  std::mt19937 gen(rd());
+  std::mt19937 gen(config.seed);
 
   // Create distributions for each dimension
   std::vector<std::normal_distribution<float>> dists;
@@ -204,12 +206,12 @@ generate_intermediate_states(const float *start_pose, const float *end_pose,
 // Generate perturbation cache (pre-scaled random offsets)
 inline std::vector<std::vector<float>>
 generate_perturbation_cache(const float *scale_per_dim, int n_dims,
-                            int num_perturbations, float perturbation_scale) {
+                            int num_perturbations, float perturbation_scale,
+                            unsigned int seed = 0) {
 
   std::vector<std::vector<float>> perturbations(num_perturbations);
 
-  std::random_device rd;
-  std::mt19937 gen(rd());
+  std::mt19937 gen(seed);
   std::normal_distribution<float> dist(0.0f, 1.0f);
 
   for (int i = 0; i < num_perturbations; i++) {
@@ -369,6 +371,7 @@ struct GoalSamplingConfig {
   int num_samples = 32;
   std::vector<float> sigma;
   int n_dims = 4;
+  unsigned int seed = 0;  // goal_sampling_config.seed
 
   // Default sigma values
   GoalSamplingConfig() : sigma({2.0f, 2.0f, 0.2f, 5.0f}) {}
@@ -384,6 +387,7 @@ inline GoalSamplingConfig load_goal_sampling(const py::dict &config, int n_dims,
       gs.contains("enabled") ? gs["enabled"].cast<bool>() : true;
   goal_sampling.num_samples =
       gs.contains("num_samples") ? gs["num_samples"].cast<int>() : 32;
+  goal_sampling.seed = gs.contains("seed") ? gs["seed"].cast<unsigned int>() : 0;
   if (gs.contains("angular_dims")) {
     goal_sampling.angular_dims = gs["angular_dims"].cast<std::vector<int>>();
   } else if (n_dims > 2) {
@@ -485,6 +489,7 @@ sample_goal_region(const float *start_pose, const float *goal_pose,
   sample_config.sampling_sigma = gs_config.sigma.data();
   sample_config.min_bounds = min_bounds.data();
   sample_config.max_bounds = max_bounds.data();
+  sample_config.seed = gs_config.seed;
 
   // Sample and create nodes
   auto sampled_nodes = sample_and_create_nodes<NodeType>(
