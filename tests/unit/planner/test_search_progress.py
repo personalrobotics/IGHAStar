@@ -8,6 +8,7 @@ reports, and the final report is made on the caller's thread.
 import copy
 import pathlib
 import sys
+import threading
 import time
 
 import pytest
@@ -111,6 +112,8 @@ def test_report_contents(build, bidirectional):
     assert final["solutions"] == out["solutions"] > 0
     assert final["best_cost"] == pytest.approx(out["cost_trace"][-1])
     assert 0 <= final["first_solution_expansion"] <= final["expansions"]
+    firsts = [(r["first_solution_expansion"], r["expansions"]) for r in reports if r["first_solution_expansion"] is not None]
+    assert all(first <= n for first, n in firsts)
     keys = ("level", "Q_v", "inactive_Q_v", "Seen")
     for d in ([final["forward"], final["backward"]] if bidirectional else [final]):
         assert all(isinstance(d[k], int) for k in keys)
@@ -174,3 +177,36 @@ def test_fast_mode_reports_are_delivered_one_at_a_time_in_order():
         assert expansions == sorted(expansions)
         costs = [r["best_cost"] for r in reports if r["best_cost"] is not None]
         assert costs == sorted(costs, reverse=True)
+        # the solution count and the expansion count come from the same moment
+        assert all(r["first_solution_expansion"] <= r["expansions"] for r in reports
+                   if r["first_solution_expansion"] is not None)
+
+
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_interval_holds_when_the_gil_is_busy(bidirectional):
+    # generic_torch searches without the GIL, so another Python thread can hold it when a report comes due. The
+    # interval is counted from when fn is called, so two calls are never closer than progress_every_s.
+    extra = {"goal_sampling_config": {"space_type": "R_N", "angular_dims": []}} if bidirectional else {}
+    cfg = gp.make_configs("generic_torch", gp.callbacks(goal_test=gp.goal_test_never), hysteresis=20, **extra)
+    planner = create_planner(cfg, bidirectional=bidirectional)  # searches ~0.1 s, to exhaustion
+    every, calls, stop = 0.005, [], threading.Event()
+
+    def hog():  # pure Python: holds the GIL until the interpreter switches threads
+        while not stop.is_set():
+            pass
+
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(0.01)  # a waiting report can be held up longer than one interval
+    thread = threading.Thread(target=hog)
+    thread.start()
+    try:
+        planner.search(gp.START.clone(), gp.GOAL.clone(), torch.zeros(1), 50000, 20, True,
+                       progress=lambda r: calls.append((time.monotonic(), r["final"])), progress_every_s=every)
+    finally:
+        stop.set()
+        thread.join()
+        sys.setswitchinterval(old)
+    during = [t for t, final in calls if not final]
+    assert len(during) >= 3
+    gaps = [b - a for a, b in zip(during, during[1:])]
+    assert min(gaps) >= every - 5e-4, f"two reports {min(gaps) * 1e3:.2f} ms apart, interval {every * 1e3:.0f} ms"

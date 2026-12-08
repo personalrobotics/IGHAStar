@@ -298,8 +298,8 @@ planner.search(start, goal, world, expansion_limit, hysteresis_threshold, ignore
                progress=fn, progress_every_s=10.0)
 ```
 
-- `fn(report)` is called at most once every `progress_every_s` seconds (`0` reports after every expansion), and
-  once more when the search ends. `report["final"]` is `True` only for that last call. Its numbers match what the
+- `fn(report)` is called at most once every `progress_every_s` seconds, counted from when it was last called
+  (`0` reports after every expansion), and once more when the search ends. `report["final"]` is `True` only for that last call. Its numbers match what the
   planner returns afterwards (`get_profiler_info()`, `get_path_list()`): for `IGHAStar` it comes after the
   post-search goal check.
 - `fn` only observes. `report` is a dict copied from the search state, and the return value of `fn` is ignored,

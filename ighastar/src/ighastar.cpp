@@ -949,7 +949,7 @@ public:
   // One progress report. The dict is a copy: the callback cannot change the
   // search, and its return value is ignored.
   void report_progress(bool final) {
-    progress_timer.report([&](py::dict &d) {
+    progress_timer.report(final, [&](py::dict &d) {
       d["final"] = final;
       d["elapsed_s"] = progress_timer.elapsed_s();
       d["expansions"] = expansion_counter;
@@ -1266,28 +1266,8 @@ public:
   }
 
   // One progress report, from either search thread or, for the final one,
-  // the caller. The values are copied before the GIL is taken. In fast mode
-  // both threads can get here at once: claim() makes the copies and the calls
-  // happen one at a time, in order, and skips a report while one is in flight.
+  // the caller. Timer::report makes reports one at a time and in order.
   void report_progress(bool final) {
-    const auto claim = progress_timer.claim(final);
-    if (!claim.owns_lock())
-      return;
-    const int expansions = total_expansions.load();
-    float best;
-    size_t solutions;
-    int first;
-    {
-      std::lock_guard<std::mutex> lock(path_mutex);
-      best = shared_Omega.load();
-      solutions = best_path_list.size();
-      first = first_solution_expansion;
-    }
-    int n_switches;
-    {
-      std::lock_guard<std::mutex> lock(profiling_lists_mutex);
-      n_switches = switches;
-    }
     auto counts = [](const DirectionCounts &c) {
       py::dict d;
       d["level"] = c.level.load(std::memory_order_relaxed);
@@ -1296,7 +1276,24 @@ public:
       d["Seen"] = c.Seen.load(std::memory_order_relaxed);
       return d;
     };
-    progress_timer.report([&](py::dict &d) {
+    progress_timer.report(final, [&](py::dict &d) {
+      int expansions, first, n_switches;
+      float best;
+      size_t solutions;
+      {
+        // The expansion count is read with the solution fields: the other
+        // thread cannot record a first solution from a later expansion than
+        // the count reported here.
+        std::lock_guard<std::mutex> lock(path_mutex);
+        expansions = total_expansions.load();
+        best = shared_Omega.load();
+        solutions = best_path_list.size();
+        first = first_solution_expansion;
+      }
+      {
+        std::lock_guard<std::mutex> lock(profiling_lists_mutex);
+        n_switches = switches;
+      }
       d["final"] = final;
       d["elapsed_s"] = progress_timer.elapsed_s();
       d["expansions"] = expansions;

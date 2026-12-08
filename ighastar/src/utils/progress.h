@@ -54,35 +54,34 @@ public:
   double elapsed_s() const {
     return std::chrono::duration<double>(clock::now() - t0_).count();
   }
-  // True once per interval, for exactly one caller, also when two search
-  // threads ask at the same time.
-  bool due() {
-    if (!fn_)
-      return false;
-    const auto now = clock::now().time_since_epoch().count();
-    auto next = next_.load();
-    while (now >= next) {
-      if (next_.compare_exchange_weak(next, now + every_))
-        return true;
-    }
-    return false;
+  // Cheap check in the search loop: has the interval passed? report() checks
+  // again before it calls fn.
+  bool due() const {
+    return fn_ && clock::now().time_since_epoch().count() >=
+                      next_.load(std::memory_order_relaxed);
   }
-  // Taken before a report copies the search state and held until fn returns,
-  // so reports are delivered one at a time and in the order they were taken.
-  // wait=false (a report during the search) gives up if another report is in
-  // flight: that report is simply skipped.
-  std::unique_lock<std::mutex> claim(bool wait) {
-    std::unique_lock<std::mutex> lock(busy_, std::defer_lock);
-    if (wait)
-      lock.lock();
-    else
-      lock.try_lock();
-    return lock;
-  }
-  // Call fn(d) with the GIL held; fill(d) builds the dict. A Python exception
+  // Call fn(d); fill(d) copies the search state into d. A Python exception
   // raised by fn propagates as py::error_already_set.
-  template <class Fill> void report(Fill &&fill) {
+  // - One report at a time, in order: busy_ is held from the copy until fn
+  //   returns. A report during the search gives up if another one holds it
+  //   (in BiIGHAStar fast mode both threads can get here at once).
+  // - The interval is counted from when fn is called: the time is checked
+  //   again after the GIL is taken, which can wait on other Python threads.
+  //   So two calls during the search are at least every_s apart. The final
+  //   report is always made.
+  template <class Fill> void report(bool final, Fill &&fill) {
+    std::unique_lock<std::mutex> lock(busy_, std::defer_lock);
+    if (final)
+      lock.lock();
+    else if (!lock.try_lock())
+      return;
     py::gil_scoped_acquire gil; // a no-op if this thread holds it
+    if (!final) {
+      const auto now = clock::now().time_since_epoch().count();
+      if (now < next_.load(std::memory_order_relaxed))
+        return; // a report went out while this one waited
+      next_.store(now + every_, std::memory_order_relaxed);
+    }
     py::dict d;
     fill(d);
     const py::handle fn(fn_);
