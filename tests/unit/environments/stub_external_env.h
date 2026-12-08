@@ -6,13 +6,18 @@
 #include <generic_common.h>
 
 #include <cmath>
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 class Environment : public GenericEnvironmentBase {
 public:
   Environment(const py::dict &config, int time_direction_ = 1)
       : GenericEnvironmentBase(config, time_direction_) {}
+
+  // Optional progress hook: reported under "env" by search(..., progress=fn).
+  std::map<std::string, double> progress() const { return {{"probe", 1.0}}; }
 
   float heuristic(float *pose, float *goal) {
     float s = 0.0f;

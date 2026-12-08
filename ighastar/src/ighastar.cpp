@@ -6,6 +6,7 @@
 #include <memory>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <random>
 #include <thread>
@@ -37,6 +38,7 @@ static float us_since(std::chrono::high_resolution_clock::time_point t0) {
       .count();
 }
 #include "utils/sampling_utils.h"
+#include "utils/progress.h"
 #include "utils/tree_utils.h"
 #include "utils/tree_utils.cpp"
 #include <chrono>
@@ -92,6 +94,8 @@ public:
   std::vector<int> expansion_list;
   std::vector<int> level_list; // level the search moved to at each switch (parallel to expansion_list)
   int first_goal_level = -1;  // level in force when the first goal was popped, before the switch
+  int first_solution_expansion = -1; // expansion_counter when the first solution was found
+  progress::Timer progress_timer;    // search(..., progress=fn): see utils/progress.h
   int expanding_level = 0;    // level of the last pop; search() switches once more on the way out
   std::shared_ptr<Node> start_node_saved; // for the post-search goal check in search_adapter
   std::shared_ptr<Node> goal_node_saved;
@@ -284,6 +288,7 @@ public:
     expansion_list.clear();
     level_list.clear();
     first_goal_level = -1;
+    first_solution_expansion = -1;
     expanding_level = 0;
     start_node_saved.reset();
     goal_node_saved.reset();
@@ -632,6 +637,8 @@ public:
             neighbor->g < Omega) {
           if (first_goal_level < 0)
             first_goal_level = expanding_level;
+          if (first_solution_expansion < 0)
+            first_solution_expansion = expansion_counter;
           SUCCESS = true;
           if (debug) {
             std::cout << "expansions: " << expansion_counter
@@ -834,6 +841,8 @@ public:
           // expansion count. Keep the level that actually found the goal.
           if (first_goal_level < 0)
             first_goal_level = level;
+          if (first_solution_expansion < 0)
+            first_solution_expansion = expansion_counter;
           SUCCESS = true;
           if (debug) {
             std::cout << "expansions: " << expansion_counter
@@ -899,6 +908,8 @@ public:
             std::chrono::duration<float, std::micro>(end_time - start_time)
                 .count();
         cost_exp_list.push_back(Omega);
+        if (progress_timer.due())
+          report_progress(false);
       }
       start_time = std::chrono::high_resolution_clock::now();
       combine_Q_v_and_prune();      // puts inactive_Q_v into Q_v
@@ -935,10 +946,48 @@ public:
     }
   }
 
+  // One progress report. The dict is a copy: the callback cannot change the
+  // search, and its return value is ignored.
+  void report_progress(bool final) {
+    progress_timer.report([&](py::dict &d) {
+      d["final"] = final;
+      d["elapsed_s"] = progress_timer.elapsed_s();
+      d["expansions"] = expansion_counter;
+      d["level"] = level;
+      d["switches"] = switches;
+      d["best_cost"] = SUCCESS ? py::cast(Omega) : py::none();
+      d["solutions"] = best_path_list.size();
+      d["first_solution_expansion"] = first_solution_expansion >= 0
+                                          ? py::cast(first_solution_expansion)
+                                          : py::none();
+      d["Q_v"] = Q_v.size();
+      d["inactive_Q_v"] = inactive_Q_v.size();
+      d["Seen"] = Seen.size();
+      progress::add_env(d, "env", env);
+    });
+  }
+
   bool search_adapter(torch::Tensor start_tensor, torch::Tensor goal_tensor,
                       torch::Tensor world_tensor, int expansion_limit,
                       int hysteresis_threshold,
-                      bool ignore_goal_validity = false) {
+                      bool ignore_goal_validity = false,
+                      const py::object &progress = py::none(),
+                      double progress_every_s = 10.0) {
+    progress_timer.start(progress, progress_every_s);
+    progress::Scope progress_scope{progress_timer};
+    const bool ok = search_and_check(start_tensor, goal_tensor, world_tensor,
+                                     expansion_limit, hysteresis_threshold,
+                                     ignore_goal_validity);
+    // After the post-search pass, so the last report matches what is returned.
+    if (progress_timer.on())
+      report_progress(true);
+    return ok;
+  }
+
+  // search, then the post-search goal check.
+  bool search_and_check(torch::Tensor start_tensor, torch::Tensor goal_tensor,
+                        torch::Tensor world_tensor, int expansion_limit,
+                        int hysteresis_threshold, bool ignore_goal_validity) {
     auto world_t0 = std::chrono::high_resolution_clock::now();
     env->set_world(world_tensor);
     float world_us = us_since(world_t0);
@@ -1027,6 +1076,8 @@ public:
         // expansion count. Keep the level that actually found the goal.
         if (first_goal_level < 0)
           first_goal_level = expanding_level;
+        if (first_solution_expansion < 0)
+          first_solution_expansion = expansion_counter;
         SUCCESS = true;
         if (debug) {
           std::cout << "(post search) expansions: " << expansion_counter
@@ -1194,6 +1245,70 @@ public:
   std::vector<std::shared_ptr<Node>> best_path;
   std::vector<std::vector<std::shared_ptr<Node>>> best_path_list;
   int expansion_limit = 0;
+  int first_solution_expansion = -1; // total_expansions at the first path (path_mutex)
+
+  // search(..., progress=fn): see utils/progress.h. Each direction publishes
+  // its own level and queue sizes here, so a report made on the other thread
+  // reads them without touching that search's queues.
+  progress::Timer progress_timer;
+  struct DirectionCounts {
+    std::atomic<int> level{0}, Q_v{0}, inactive_Q_v{0}, Seen{0};
+  };
+  DirectionCounts forward_counts, backward_counts;
+
+  void publish_counts(IGHAStar *search, bool is_forward) {
+    auto &c = is_forward ? forward_counts : backward_counts;
+    c.level.store(search->level, std::memory_order_relaxed);
+    c.Q_v.store(static_cast<int>(search->Q_v.size()), std::memory_order_relaxed);
+    c.inactive_Q_v.store(static_cast<int>(search->inactive_Q_v.size()),
+                         std::memory_order_relaxed);
+    c.Seen.store(static_cast<int>(search->Seen.size()), std::memory_order_relaxed);
+  }
+
+  // One progress report, from either search thread or, for the final one,
+  // the caller. The values are copied before the GIL is taken.
+  void report_progress(bool final) {
+    const int expansions = total_expansions.load();
+    float best;
+    size_t solutions;
+    int first;
+    {
+      std::lock_guard<std::mutex> lock(path_mutex);
+      best = shared_Omega.load();
+      solutions = best_path_list.size();
+      first = first_solution_expansion;
+    }
+    int n_switches;
+    {
+      std::lock_guard<std::mutex> lock(profiling_lists_mutex);
+      n_switches = switches;
+    }
+    auto counts = [](const DirectionCounts &c) {
+      py::dict d;
+      d["level"] = c.level.load(std::memory_order_relaxed);
+      d["Q_v"] = c.Q_v.load(std::memory_order_relaxed);
+      d["inactive_Q_v"] = c.inactive_Q_v.load(std::memory_order_relaxed);
+      d["Seen"] = c.Seen.load(std::memory_order_relaxed);
+      return d;
+    };
+    progress_timer.report([&](py::dict &d) {
+      d["final"] = final;
+      d["elapsed_s"] = progress_timer.elapsed_s();
+      d["expansions"] = expansions;
+      d["switches"] = n_switches;
+      d["best_cost"] = best < 1e5f ? py::cast(best) : py::none();
+      d["solutions"] = solutions;
+      d["first_solution_expansion"] = first >= 0 ? py::cast(first) : py::none();
+      d["forward"] = counts(forward_counts);
+      d["backward"] = counts(backward_counts);
+      if constexpr (progress::has_env_progress<Environment>::value) {
+        py::dict e;
+        progress::add_env(e, "forward", forward_search->env);
+        progress::add_env(e, "backward", backward_search->env);
+        d["env"] = e;
+      }
+    });
+  }
 
   // Record a path of this cost if it beats the best one so far. The check and
   // both writes happen under path_mutex, so in fast mode two threads that find
@@ -1204,6 +1319,8 @@ public:
     std::lock_guard<std::mutex> lock(path_mutex);
     if (cost >= shared_Omega.load())
       return false;
+    if (best_path_list.empty())
+      first_solution_expansion = total_expansions.load();
     best_path_list.push_back(path);
     shared_Omega.store(cost);
     return true;
@@ -1833,6 +1950,11 @@ public:
           std::lock_guard<std::mutex> lock(profiling_lists_mutex);
           cost_exp_list.push_back(shared_Omega.load());
         }
+        if (progress_timer.on()) {
+          publish_counts(search, is_forward);
+          if (progress_timer.due())
+            report_progress(false);
+        }
       }
 
       if (debug) {
@@ -1888,6 +2010,8 @@ public:
         max_level_profile = std::max(max_level_profile, search->level);
         expansion_list.push_back(total_expansions.load());
       }
+      if (progress_timer.on())
+        publish_counts(search, is_forward); // the new level and queue sizes
       // if running naive:
       if (debug) {
         log_stream << "check if running naive" << std::endl;
@@ -1938,6 +2062,7 @@ public:
     backward_finished.store(false);
     best_path.clear();
     best_path_list.clear();
+    first_solution_expansion = -1;
     forward_LCR_table.clear();
     backward_LCR_table.clear();
 
@@ -2071,8 +2196,16 @@ public:
 #endif
 
     // Wait for both threads to complete
-    forward_thread.join();
-    backward_thread.join();
+    {
+      // The progress callback takes the GIL on a search thread. A build
+      // without IGHASTAR_RELEASES_GIL holds it here, so release it while
+      // waiting, or the two threads would deadlock.
+      std::optional<py::gil_scoped_release> no_gil;
+      if (progress_timer.on() && PyGILState_Check())
+        no_gil.emplace();
+      forward_thread.join();
+      backward_thread.join();
+    }
     if (worker_error) {
       auto error = worker_error;
       worker_error = nullptr;
@@ -2094,7 +2227,11 @@ public:
   bool search_adapter(torch::Tensor start_tensor, torch::Tensor goal_tensor,
                       torch::Tensor world_tensor, int expansion_limit,
                       int hysteresis_threshold,
-                      bool ignore_goal_validity = false) {
+                      bool ignore_goal_validity = false,
+                      const py::object &progress = py::none(),
+                      double progress_every_s = 10.0) {
+    progress_timer.start(progress, progress_every_s);
+    progress::Scope progress_scope{progress_timer};
     auto world_t0 = std::chrono::high_resolution_clock::now();
     forward_search->env->set_world(world_tensor);
     backward_search->env->set_world(world_tensor);
@@ -2112,6 +2249,11 @@ public:
     // inactive, and preemptively expanded). A bidirectional pass also has to
     // consider near-meet pairs that were found but not yet joined.
 
+    if (progress_timer.on()) { // both threads have joined
+      publish_counts(forward_search, true);
+      publish_counts(backward_search, false);
+      report_progress(true);
+    }
     return shared_Omega.load() < 1e5f;
   }
 
@@ -2314,7 +2456,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   py::class_<IGHAStar>(m, "IGHAStar", py::module_local())
       .def(py::init<const py::dict &, bool, int>(), py::arg("config"),
            py::arg("debug") = false, py::arg("time_direction") = 1)
-      .def("search", &IGHAStar::search_adapter IGHASTAR_SEARCH_GUARD)
+      .def("search", &IGHAStar::search_adapter IGHASTAR_SEARCH_GUARD,
+           py::arg("start"), py::arg("goal"), py::arg("world"),
+           py::arg("expansion_limit"), py::arg("hysteresis_threshold"),
+           py::arg("ignore_goal_validity") = false,
+           py::arg("progress") = py::none(), py::arg("progress_every_s") = 10.0)
       .def("check_validity_batched", &IGHAStar::check_validity_batched_adapter)
       .def("get_path_list", &IGHAStar::get_path_list)
       .def("get_best_path", &IGHAStar::get_best_path)
@@ -2369,7 +2515,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   py::class_<BiIGHAStar>(m, "BiIGHAStar", py::module_local())
       .def(py::init<const py::dict &, bool>(), py::arg("config"),
            py::arg("debug") = false)
-      .def("search", &BiIGHAStar::search_adapter IGHASTAR_SEARCH_GUARD)
+      .def("search", &BiIGHAStar::search_adapter IGHASTAR_SEARCH_GUARD,
+           py::arg("start"), py::arg("goal"), py::arg("world"),
+           py::arg("expansion_limit"), py::arg("hysteresis_threshold"),
+           py::arg("ignore_goal_validity") = false,
+           py::arg("progress") = py::none(), py::arg("progress_every_s") = 10.0)
       .def("get_path_list", &BiIGHAStar::get_path_list)
       .def("get_best_path", &BiIGHAStar::get_best_path)
       .def("get_best_path_with_controls",

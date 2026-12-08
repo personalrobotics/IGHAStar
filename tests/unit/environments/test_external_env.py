@@ -61,6 +61,7 @@ def test_external_env_compiles_and_constructs():
     }
     planner = kernel.IGHAStar(configs, False)
     # Construction is the check; empty Succ means search cannot reach the goal.
+    reports = []
     ok = planner.search(
         torch.tensor([0.0, 0.0]),
         torch.tensor([1.0, 0.0]),
@@ -68,8 +69,11 @@ def test_external_env_compiles_and_constructs():
         10,
         100,
         True,
+        progress=reports.append,
     )
     assert ok is False
+    # The stub defines progress(), so the final report carries its counters.
+    assert reports[-1]["final"] and reports[-1]["env"] == {"probe": 1.0}
 
 
 if __name__ == "__main__":

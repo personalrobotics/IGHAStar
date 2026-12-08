@@ -187,6 +187,21 @@ that sampler and the near-meet perturbation cache, so each run samples the same 
   </table>
 </p>
 
+#### Progress reports
+
+A long search can report its progress while it runs. Pass a callback and an interval in seconds:
+
+```python
+def show(report):
+    print(report["elapsed_s"], report["expansions"], report["best_cost"])
+
+planner.search(start, goal, world, max_expansions, hysteresis, False, progress=show, progress_every_s=10.0)
+```
+
+The callback receives a copy of the search state and its return value is ignored, so it cannot change the search.
+It runs on the search thread. See [Environments/README.md](ighastar/src/Environments/README.md#search-progress-callback)
+for the report keys.
+
 #### Kinodynamic ESDF Terrain Queries and Viser Demo
 
 The kinodynamic environment can query terrain from either an elevation map + costmap (`map_type: elevation`, the default) or a synthetic 3D ESDF (`map_type: esdf`). The vehicle dynamics are unchanged; only the height and traversability lookups differ. ESDF support currently requires CUDA.

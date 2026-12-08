@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""search(..., progress=fn, progress_every_s=...) reports progress and only observes.
+
+Two builds: "simple" holds the GIL during search, "generic_torch" is built with
+IGHASTAR_RELEASES_GIL. Both planners: in BiIGHAStar a search thread makes the
+reports, and the final report is made on the caller's thread.
+"""
+import copy
+import pathlib
+import sys
+
+import pytest
+import torch
+import yaml
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent.parent.parent
+STANDALONE = REPO / "examples" / "standalone"
+sys.path[:0] = [str(HERE.parent), str(REPO), str(STANDALONE)]
+
+import generic_problems as gp  # noqa: E402
+from ighastar.scripts.common_utils import create_planner  # noqa: E402
+
+SIMPLE_MAP = STANDALONE / "Maps/generated_maps/multi_bottleneck/17_512.png"
+CASES = [(b, bi) for b in ("simple", "generic_torch") for bi in (False, True)]
+
+
+def _problem(build, bidirectional):
+    """(planner, args): planner.search(*args) solves a problem that changes level many times."""
+    if build == "simple":
+        if not SIMPLE_MAP.is_file():
+            pytest.skip("simple map is not on this machine")
+        from utils import get_map, resolve_map_dir
+
+        with open(STANDALONE / "Configs" / "simple_example.yml") as f:
+            cfg = copy.deepcopy(yaml.safe_load(f))
+        node = cfg["experiment_info_default"]["node_info"]
+        bitmap = get_map(cfg["map"]["name"], resolve_map_dir(cfg["map"]["dir"]), cfg["map"]["size"], node)
+        # ~2k expansions, tens of level switches, more than one solution
+        args = (torch.tensor([41.0, 141.0]), torch.tensor([300.0, 300.0]), bitmap, 3000, 1, False)
+        return create_planner(cfg, bidirectional=bidirectional), args
+    cbs = gp.callbacks(goal_test=gp.goal_test_never) if bidirectional else gp.callbacks()
+    extra = {"goal_sampling_config": {"space_type": "R_N", "angular_dims": []}} if bidirectional else {}
+    configs = gp.make_configs(build, cbs, hysteresis=20, **extra)
+    goal = gp.GOAL.clone() if bidirectional else torch.zeros(2)
+    args = (gp.START.clone(), goal, torch.zeros(1), 2000, 20, True)
+    return create_planner(configs, bidirectional=bidirectional), args
+
+
+_planners = {}
+
+
+def planner_and_args(build, bidirectional):
+    key = (build, bidirectional)
+    if key not in _planners:
+        _planners[key] = _problem(build, bidirectional)
+    return _planners[key]
+
+
+def _outcome(planner):
+    info = planner.get_profiler_info()
+    return {
+        "path": planner.get_best_path(),
+        "solutions": len(planner.get_path_list()),
+        "switches": int(info[4]),
+        "expansions": int(info[7]),
+        "expansion_list": list(info[8]),
+        "cost_trace": list(info[9]),
+        "levels": list(planner.get_level_history()) if hasattr(planner, "get_level_history") else None,
+    }
+
+
+def _search(build, bidirectional, **progress):
+    planner, args = planner_and_args(build, bidirectional)
+    reports = []
+    if progress:
+        progress.setdefault("progress", reports.append)
+    ok = planner.search(*args, **progress)
+    return ok, _outcome(planner), reports
+
+
+@pytest.mark.parametrize("build,bidirectional", CASES)
+def test_callback_does_not_change_the_search(build, bidirectional):
+    ok0, plain, _ = _search(build, bidirectional)
+    ok1, observed, reports = _search(build, bidirectional, progress_every_s=0.0)  # a report at every step
+    assert ok0 and ok1
+    assert len(reports) > 100
+    path = observed.pop("path")
+    assert torch.equal(path, plain.pop("path"))
+    assert observed == plain
+
+
+@pytest.mark.parametrize("build,bidirectional", CASES)
+def test_report_contents(build, bidirectional):
+    ok, out, reports = _search(build, bidirectional, progress_every_s=0.0)
+    assert ok
+    assert [r["final"] for r in reports] == [False] * (len(reports) - 1) + [True]
+    expansions = [r["expansions"] for r in reports]
+    assert expansions == sorted(expansions)
+    costs = [r["best_cost"] for r in reports]
+    first = next(i for i, c in enumerate(costs) if c is not None)
+    assert all(c is None for c in costs[:first])
+    assert costs[first:] == sorted(costs[first:], reverse=True)
+    assert all(r["first_solution_expansion"] is None for r in reports[:first])
+    final = reports[-1]
+    assert final["expansions"] == out["expansions"]
+    assert final["switches"] == out["switches"]
+    assert final["solutions"] == out["solutions"] > 0
+    assert final["best_cost"] == pytest.approx(out["cost_trace"][-1])
+    assert 0 <= final["first_solution_expansion"] <= final["expansions"]
+    keys = ("level", "Q_v", "inactive_Q_v", "Seen")
+    for d in ([final["forward"], final["backward"]] if bidirectional else [final]):
+        assert all(isinstance(d[k], int) for k in keys)
+    assert all(b["elapsed_s"] >= a["elapsed_s"] for a, b in zip(reports, reports[1:]))
+
+
+@pytest.mark.parametrize("build,bidirectional", CASES)
+@pytest.mark.parametrize("when", ["during", "final"])
+def test_callback_exception_propagates(build, bidirectional, when):
+    calls = []
+
+    def fn(report):
+        calls.append(report["final"])
+        if when == "during" or report["final"]:
+            raise RuntimeError("from the progress callback")
+
+    # "final": the interval outlasts the search, so only the final report runs (on the caller's thread).
+    every = 0.0 if when == "during" else 1e6
+    with pytest.raises(RuntimeError, match="from the progress callback"):
+        _search(build, bidirectional, progress=fn, progress_every_s=every)
+    assert calls[-1] is (when == "final")
+    # the planner still works, and a later search does not call the old callback
+    ok, out, _ = _search(build, bidirectional)
+    assert ok and out["solutions"] > 0
+    assert len(calls) == (1 if when == "final" else calls.count(False))
+
+
+@pytest.mark.parametrize("bidirectional", [False, True])
+@pytest.mark.parametrize("every", [-1.0, float("nan")])
+def test_bad_interval_is_refused(bidirectional, every):
+    with pytest.raises(ValueError, match="progress_every_s"):
+        _search("generic_torch", bidirectional, progress_every_s=every)

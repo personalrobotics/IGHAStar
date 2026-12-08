@@ -289,6 +289,50 @@ A compile smoke for an out-of-tree header lives in
 Give each distinct build its own `name`: torch caches extensions by name, and IGHA*'s classes are
 `py::module_local`, so several builds can be loaded in one process.
 
+## Search progress callback
+
+`IGHAStar.search` and `BiIGHAStar.search` take two optional arguments:
+
+```python
+planner.search(start, goal, world, expansion_limit, hysteresis_threshold, ignore_goal_validity,
+               progress=fn, progress_every_s=10.0)
+```
+
+- `fn(report)` is called at most once every `progress_every_s` seconds (`0` reports after every expansion), and
+  once more when the search ends. `report["final"]` is `True` only for that last call. Its numbers match what the
+  planner returns afterwards (`get_profiler_info()`, `get_path_list()`): for `IGHAStar` it comes after the
+  post-search goal check.
+- `fn` only observes. `report` is a dict copied from the search state, and the return value of `fn` is ignored,
+  so a search with a callback returns the same path, cost and profiler lists as one without.
+- `fn` runs on the search thread, so a slow callback slows the search. In `BiIGHAStar` one of the two search
+  threads makes each report, and the final report runs on the caller's thread.
+- `fn` must not call the planner's methods: use the report dict, and read results after `search` returns. In a
+  `BiIGHAStar` `fast` search the other thread keeps changing those results while `fn` runs.
+- It works whether or not the build sets `IGHASTAR_RELEASES_GIL`: the report takes the GIL itself. An exception
+  raised in `fn` ends the search and propagates out of `search`, from either `BiIGHAStar` thread.
+- Without `progress`, nothing changes. A negative `progress_every_s` raises `ValueError`.
+
+Report keys:
+
+| Key | Meaning |
+|---|---|
+| `final` | `True` for the report made when the search ends |
+| `elapsed_s` | seconds since `search` started |
+| `expansions` | expansions so far (`BiIGHAStar`: both directions) |
+| `switches` | level switches so far |
+| `best_cost` | cost of the best solution, `None` before the first one. It never increases. |
+| `solutions` | number of solutions found (`len(get_path_list())` at the end) |
+| `first_solution_expansion` | expansion count when the first solution was found, or `None` |
+| `level`, `Q_v`, `inactive_Q_v`, `Seen` | `IGHAStar`: the current level and queue sizes |
+| `forward`, `backward` | `BiIGHAStar`: a dict with `level`, `Q_v`, `inactive_Q_v` and `Seen` for each direction |
+| `env` | only if the environment defines `progress()`: its value (`BiIGHAStar`: `{"forward": ..., "backward": ...}`) |
+
+An environment can add its own counters by defining `progress()`, returning anything pybind11 can convert (for
+example a `std::map<std::string, double>` or a `py::dict`). It is detected at compile time: environments without
+it report nothing extra. It is called with the GIL held. In a `BiIGHAStar` `fast` search the other direction may be
+running at the same time, so `progress()` should only read counters that are safe to read concurrently (for
+example `std::atomic`).
+
 ---
 
 **Note:**
