@@ -168,7 +168,8 @@ struct NearMeet2PBVP {
       }
     }
     cached_perturbations = sampling::generate_perturbation_cache(
-        lcr, n_dims, num_perturbations, perturbation_scale);
+        lcr, n_dims, num_perturbations, perturbation_scale,
+        sampling::goal_sampling_seed(config));
     if (!mpc_shooting_self_check()) {
       throw std::runtime_error("mpc shooting self-check failed");
     }

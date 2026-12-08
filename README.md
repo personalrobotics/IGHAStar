@@ -172,7 +172,7 @@ BiIGHA* runs its forward and backward searches on two threads. `bidirectional_mo
   Backside kinodynamic set on an RTX 3080), but the result can differ from run to run.
 
 The backward search starts from goal states sampled around the goal. `goal_sampling_config.seed` (default 0) seeds
-that sampler, so each run samples the same states.
+that sampler and the near-meet perturbation cache, so each run samples the same states.
 
 <p align="center">
   <table>

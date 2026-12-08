@@ -1037,9 +1037,9 @@ public:
              std::vector<float>>
   get_profiler_info() {
     float avg_successor_time = expansion_counter > 0 ? successor_time / expansion_counter : 0;
-    float avg_goal_check_time = goal_check_time / expansion_counter;
-    float avg_overhead_time = overhead_time / switches;
-    float avg_g_update_time = g_update_time / expansion_counter;
+    float avg_goal_check_time = expansion_counter > 0 ? goal_check_time / expansion_counter : 0;
+    float avg_overhead_time = switches > 0 ? overhead_time / switches : 0;
+    float avg_g_update_time = expansion_counter > 0 ? g_update_time / expansion_counter : 0;
     return std::make_tuple(avg_successor_time, avg_goal_check_time,
                            avg_overhead_time, avg_g_update_time, switches,
                            max_level_profile, Q_v_size, expansion_counter,
@@ -1178,8 +1178,6 @@ public:
   std::mutex profiling_lists_mutex;
 
   // Profiling related variables (aggregated from both searches)
-  std::chrono::high_resolution_clock::time_point start_time;
-  std::chrono::high_resolution_clock::time_point end_time;
   float successor_time;
   float goal_check_time;
   float overhead_time;
@@ -1321,14 +1319,17 @@ public:
     if (released.empty())
       return;
     igha::unordered_set<const Node *> gone;
-    for (const auto &node : released)
+    igha::unordered_set<int> cells; // each cell is filtered once
+    for (const auto &node : released) {
       gone.insert(node.get());
+      cells.insert(static_cast<int>(node->LCR_index));
+    }
     std::lock_guard<std::mutex> lock(LCR_mutex);
     auto &LCR_table = is_forward ? forward_LCR_table : backward_LCR_table;
-    for (const auto &node : released) {
-      auto it = LCR_table.find(node->LCR_index);
+    for (int cell_idx : cells) {
+      auto it = LCR_table.find(cell_idx);
       if (it == LCR_table.end())
-        continue; // cell already emptied by an earlier vertex
+        continue;
       auto &cell = it->second;
       cell.erase(std::remove_if(cell.begin(), cell.end(),
                                 [&](const auto &entry) {
@@ -1570,6 +1571,9 @@ public:
         // Check termination conditions
         if (search_complete.load())
           break;
+        // The other search may have used the last expansion while this one waited for its turn.
+        if (total_expansions.load() >= expansion_limit)
+          break;
         if (my_finished.load() && other_finished.load()) {
           search_complete.store(true);
           break;
@@ -1596,7 +1600,7 @@ public:
           break;
         }
 
-        // Per-thread clocks. The member start_time is shared by both workers.
+        // Per-thread clock: the two workers may run at the same time.
         auto slot_t0 = std::chrono::high_resolution_clock::now();
         if (debug) {
           log_stream << "start time measurement" << std::endl;
@@ -1775,7 +1779,7 @@ public:
       }
       // Level change - mirrors IGHAStar's outer loop end
       // combine_Q_v_and_prune(); change_resolution_g_update(); Activate();
-      start_time = std::chrono::high_resolution_clock::now();
+      auto level_t0 = std::chrono::high_resolution_clock::now(); // per thread
       // set the search->Omega to the shared_Omega:
       search->Omega = shared_Omega.load();
       if (debug) {
@@ -1789,7 +1793,7 @@ public:
       release_from_LCR_table(is_forward, released);
       search->change_resolution_g_update();
       search->Activate();
-      end_time = std::chrono::high_resolution_clock::now();
+      const float level_us = us_since(level_t0);
       // not pruning seen right now because that might also require figuring out
       // the G_LCR and V_LCR
       if (debug) {
@@ -1798,10 +1802,8 @@ public:
       int total_nodes = search->Q_v.size() + search->inactive_Q_v.size() +
                         search->Seen.size();
       if (total_nodes > 0) {
-        overhead_time +=
-            std::chrono::duration<float, std::micro>(end_time - start_time)
-                .count() /
-            total_nodes;
+        std::lock_guard<std::mutex> lock(profiling_lists_mutex);
+        overhead_time += level_us / total_nodes;
       }
       // Check if search is exhausted
       if (debug) {
@@ -1818,9 +1820,13 @@ public:
         }
         break;
       }
-      switches++;
-      max_level_profile = std::max(max_level_profile, search->level);
-      expansion_list.push_back(total_expansions.load());
+      {
+        // shared with the other search, which in fast mode runs at the same time
+        std::lock_guard<std::mutex> lock(profiling_lists_mutex);
+        switches++;
+        max_level_profile = std::max(max_level_profile, search->level);
+        expansion_list.push_back(total_expansions.load());
+      }
       // if running naive:
       if (debug) {
         log_stream << "check if running naive" << std::endl;
@@ -1860,7 +1866,7 @@ public:
   void search(float *start, float *goal, int expansion_limit,
               int hysteresis_threshold, bool ignore_goal_validity = false) {
     // measure time spent before starting search:
-    start_time = std::chrono::high_resolution_clock::now();
+    const auto init_t0 = std::chrono::high_resolution_clock::now();
     // Reset state
     shared_Omega.store(1e5f);
     turn = 0;
@@ -1967,6 +1973,12 @@ public:
         backward_log.flush();
       }
     }
+    // Timed before the workers start, so nothing here races with them.
+    init_time = us_since(init_t0);
+    if (debug) {
+      std::cout << "Initialization time: " << init_time << " microseconds"
+                << std::endl;
+    }
     // Launch parallel search threads with log streams
     std::thread forward_thread(
         &BiIGHAStar::search_worker_guarded, this, forward_search, backward_search,
@@ -1977,14 +1989,6 @@ public:
         &BiIGHAStar::search_worker_guarded, this, backward_search, forward_search,
         backward_start, backward_goal, forward_start, expansion_limit,
         hysteresis_threshold, false, std::ref(backward_log));
-    end_time = std::chrono::high_resolution_clock::now();
-    float initialization_time =
-        std::chrono::duration<float, std::micro>(end_time - start_time).count();
-    init_time = initialization_time;
-    if (debug) {
-      std::cout << "Initialization time: " << initialization_time
-                << " microseconds" << std::endl;
-    }
     // Set thread affinity to ensure threads run on different CPU cores for true
     // parallelism
 #ifdef __linux__

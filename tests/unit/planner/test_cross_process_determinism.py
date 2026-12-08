@@ -71,13 +71,13 @@ def _load_yaml(name):
         return yaml.safe_load(f)
 
 
-def _search_simple(bidirectional=False, mode=None):
+def _search_simple(bidirectional=False, mode=None, budget=800):
     sys.path.insert(0, str(STANDALONE))
     from utils import get_map, resolve_map_dir
 
     cfg = _load_yaml("simple_example.yml")
     info = cfg["experiment_info_default"]
-    info["max_expansions"] = 800
+    info["max_expansions"] = budget
     info["hysteresis"] = 1
     if mode:
         info["bidirectional_mode"] = mode
@@ -180,6 +180,15 @@ def test_cpu_search_matches_across_processes(name):
     assert first["path"] == second["path"]
     assert first["controls"] == second["controls"]
     assert first["expansions"] == second["expansions"]
+    assert first["cost_trace"] == second["cost_trace"]
+
+
+@pytest.mark.parametrize("budget", [1, 2, 3, 7, 50])
+def test_bi_deterministic_stays_within_the_budget(budget):
+    # The searches take turns. One that waited for its turn must not expand once the other used the last expansion.
+    if not _available("simple_bi"):
+        pytest.skip("simple_bi inputs are not on this machine")
+    assert _search_simple(bidirectional=True, budget=budget)["expansions"] <= budget
 
 
 def test_bi_fast_mode_solves():

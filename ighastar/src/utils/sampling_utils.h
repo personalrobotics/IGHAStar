@@ -377,6 +377,13 @@ struct GoalSamplingConfig {
   GoalSamplingConfig() : sigma({2.0f, 2.0f, 0.2f, 5.0f}) {}
 };
 
+// goal_sampling_config.seed (default 0). It seeds the goal sampler and the
+// near-meet perturbation cache.
+inline unsigned int goal_sampling_seed(const py::dict &config) {
+  auto gs = config_utils::get_config_dict(config, "goal_sampling_config").first;
+  return gs.contains("seed") ? gs["seed"].cast<unsigned int>() : 0;
+}
+
 // Read goal_sampling_config once. sigma falls back to lcr per dimension.
 inline GoalSamplingConfig load_goal_sampling(const py::dict &config, int n_dims,
                                              const float *lcr) {
@@ -387,7 +394,7 @@ inline GoalSamplingConfig load_goal_sampling(const py::dict &config, int n_dims,
       gs.contains("enabled") ? gs["enabled"].cast<bool>() : true;
   goal_sampling.num_samples =
       gs.contains("num_samples") ? gs["num_samples"].cast<int>() : 32;
-  goal_sampling.seed = gs.contains("seed") ? gs["seed"].cast<unsigned int>() : 0;
+  goal_sampling.seed = goal_sampling_seed(config);
   if (gs.contains("angular_dims")) {
     goal_sampling.angular_dims = gs["angular_dims"].cast<std::vector<int>>();
   } else if (n_dims > 2) {
