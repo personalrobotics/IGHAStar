@@ -417,7 +417,10 @@ public:
     }
   }
 
-  void combine_Q_v_and_prune() {
+  // released, if given, receives every vertex pruned here, so that a caller
+  // holding its own references (BiIGHAStar's LCR tables) can drop them too.
+  void combine_Q_v_and_prune(
+      std::vector<std::shared_ptr<Node>> *released = nullptr) {
     auto level_t0 = std::chrono::high_resolution_clock::now();
     // combine Q_v and inactive_Q_v
     igha::unordered_set<std::shared_ptr<Node>> new_inactive_Q_v;
@@ -434,6 +437,8 @@ public:
         new_inactive_Q_v_hash.insert(node->hash);
       } else {
         release_from_V(node);
+        if (released)
+          released->push_back(node);
         if (save_pruned_vertices)
           pruned.push_back(node);
       }
@@ -445,6 +450,8 @@ public:
         new_inactive_Q_v_hash.insert(node->hash);
       } else {
         release_from_V(node);
+        if (released)
+          released->push_back(node);
         if (save_pruned_vertices)
           pruned.push_back(node);
       }
@@ -1029,7 +1036,7 @@ public:
   std::tuple<float, float, float, float, int, int, int, int, std::vector<int>,
              std::vector<float>>
   get_profiler_info() {
-    float avg_successor_time = successor_time / expansion_counter;
+    float avg_successor_time = expansion_counter > 0 ? successor_time / expansion_counter : 0;
     float avg_goal_check_time = goal_check_time / expansion_counter;
     float avg_overhead_time = overhead_time / switches;
     float avg_g_update_time = g_update_time / expansion_counter;
@@ -1083,6 +1090,8 @@ public:
   std::mutex worker_error_mutex;
   std::atomic<bool> backward_finished{false};
 
+  //  take_turn waits for this search's turn (or for the other search to finish), give_turn hands the turn over. 
+  // Both do nothing in fast mode.
   // bidirectional_mode (config, top level or experiment_info_default):
   //   "deterministic" (default): the two searches take turns, one step (an expansion, or a level change) each,
   //     forward first. Nothing in one search runs while the other's step runs, so the result, the cost trace and
@@ -1124,6 +1133,46 @@ public:
   std::vector<std::shared_ptr<Node>> best_path;
   std::vector<std::vector<std::shared_ptr<Node>>> best_path_list;
   int expansion_limit = 0;
+
+  // Record a path of this cost if it beats the best one so far. The check and
+  // both writes happen under path_mutex, so in fast mode two threads that find
+  // paths at the same time can never raise shared_Omega or leave the worse
+  // path last in best_path_list (get_best_path returns the last one).
+  bool publish_better_path(float cost,
+                           const std::vector<std::shared_ptr<Node>> &path) {
+    std::lock_guard<std::mutex> lock(path_mutex);
+    if (cost >= shared_Omega.load())
+      return false;
+    best_path_list.push_back(path);
+    shared_Omega.store(cost);
+    return true;
+  }
+
+  // Test hook for publish_better_path. Clears this planner's result, then
+  // n_threads threads each publish the costs n_costs, n_costs - 1, ..., 1 at
+  // once, so most calls race to lower the same Omega. Each path holds `cost`
+  // empty entries, so its length says which cost it was published with.
+  // Returns the final best cost and the length of every recorded path, in
+  // order: with a correct publish the lengths strictly fall, ending at 1.
+  std::tuple<float, std::vector<int>> stress_publish_better_path(int n_threads,
+                                                                 int n_costs) {
+    shared_Omega.store(1e5f);
+    best_path_list.clear();
+    std::vector<std::thread> threads;
+    for (int t = 0; t < n_threads; t++)
+      threads.emplace_back([&] {
+        for (int c = n_costs; c >= 1; c--)
+          publish_better_path(static_cast<float>(c),
+                              std::vector<std::shared_ptr<Node>>(c));
+      });
+    for (auto &thread : threads)
+      thread.join();
+    std::vector<int> lengths;
+    for (const auto &path : best_path_list)
+      lengths.push_back(static_cast<int>(path.size()));
+    best_path_list.clear(); // its paths hold no nodes
+    return {shared_Omega.load(), lengths};
+  }
 
   // Profiling lists mutex
   std::mutex profiling_lists_mutex;
@@ -1260,6 +1309,35 @@ public:
     auto &LCR_table = is_forward ? forward_LCR_table : backward_LCR_table;
     // Add this node to the list (multiple nodes per cell allowed)
     LCR_table[LCR_idx].push_back({v->g, v});
+  }
+
+  // Drop the vertices this direction pruned at a level change from its LCR
+  // table, as combine_Q_v_and_prune drops them from Q_v and V, so they are
+  // freed. This leaves the search unchanged: a meet through a pruned vertex u
+  // costs at least f_u >= Omega (admissible heuristic), so NearMeet would
+  // reject it. The order of the remaining entries is kept.
+  void release_from_LCR_table(
+      bool is_forward, const std::vector<std::shared_ptr<Node>> &released) {
+    if (released.empty())
+      return;
+    igha::unordered_set<const Node *> gone;
+    for (const auto &node : released)
+      gone.insert(node.get());
+    std::lock_guard<std::mutex> lock(LCR_mutex);
+    auto &LCR_table = is_forward ? forward_LCR_table : backward_LCR_table;
+    for (const auto &node : released) {
+      auto it = LCR_table.find(node->LCR_index);
+      if (it == LCR_table.end())
+        continue; // cell already emptied by an earlier vertex
+      auto &cell = it->second;
+      cell.erase(std::remove_if(cell.begin(), cell.end(),
+                                [&](const auto &entry) {
+                                  return gone.count(entry.second.get()) > 0;
+                                }),
+                 cell.end());
+      if (cell.empty())
+        LCR_table.erase(it);
+    }
   }
 
   // Check for near-meet with the other search direction
@@ -1425,7 +1503,12 @@ public:
           worker_error = std::current_exception();
       }
       search_complete.store(true);
-      (is_forward ? forward_finished : backward_finished).store(true);
+      {
+        // set the flag under turn_mutex: a waiter that has just checked it
+        // and is about to sleep would otherwise miss this wake-up
+        std::lock_guard<std::mutex> lock(turn_mutex);
+        (is_forward ? forward_finished : backward_finished).store(true);
+      }
       turn_cv.notify_all();  // the other search may be waiting for this one's turn
     }
   }
@@ -1557,24 +1640,13 @@ public:
           float new_cost = v->f;
 
           if (new_cost < shared_Omega.load()) {
-            if (debug) {
-              log_stream << "update Omega" << std::endl;
-            }
-            shared_Omega.store(new_cost);
-            search->Omega = new_cost;
-
-            if (debug) {
-              log_stream << "lock path mutex" << std::endl;
-            }
             best_path_local = search->reconstruct_path(start_node, v);
             if (not is_forward) {
               // reverse the best_path_local:
               std::reverse(best_path_local.begin(), best_path_local.end());
             }
-            {
-              std::lock_guard<std::mutex> lock(path_mutex);
-              best_path_list.push_back(best_path_local);
-            }
+            if (publish_better_path(new_cost, best_path_local))
+              search->Omega = new_cost;
             if (debug) {
               log_stream << "push best path" << std::endl;
 
@@ -1687,14 +1759,8 @@ public:
               log_stream << "time for checking near meets: " << nm_us
                          << " microseconds" << std::endl;
             }
-            if (found) {
-              {
-                std::lock_guard<std::mutex> lock(path_mutex);
-                best_path_list.push_back(connected_path);
-                shared_Omega.store(path_cost);
-                search->Omega = path_cost;
-              }
-            }
+            if (found && publish_better_path(path_cost, connected_path))
+              search->Omega = path_cost;
           }
         }
         local_insert += us_since(slot_t0) - (local_nm - nm_at_loop);
@@ -1718,7 +1784,9 @@ public:
                    << " and inactive_Q_v size: " << search->inactive_Q_v.size()
                    << std::endl;
       }
-      search->combine_Q_v_and_prune();
+      std::vector<std::shared_ptr<Node>> released;
+      search->combine_Q_v_and_prune(&released);
+      release_from_LCR_table(is_forward, released);
       search->change_resolution_g_update();
       search->Activate();
       end_time = std::chrono::high_resolution_clock::now();
@@ -2231,5 +2299,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_time_breakdown", &BiIGHAStar::get_time_breakdown)
       .def("get_preemptive_expansions",
            &BiIGHAStar::get_preemptive_expansions)
-      .def("get_search_tree", &BiIGHAStar::get_search_tree);
+      .def("get_search_tree", &BiIGHAStar::get_search_tree)
+      // test hook (tests/unit/planner/test_bi_publish_race.py); clears the result
+      .def("_stress_publish_better_path",
+           &BiIGHAStar::stress_publish_better_path, py::arg("n_threads"),
+           py::arg("n_costs"), py::call_guard<py::gil_scoped_release>());
 }

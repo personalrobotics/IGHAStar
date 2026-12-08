@@ -52,6 +52,8 @@ def _result(planner, ok) -> dict:
         "rows": int(path.shape[0]),
         # The best cost after every expansion: a two-thread search must also record it in the same order.
         "cost_trace": _digest(torch.tensor(list(info[9]), dtype=torch.float64)),
+        "costs": [float(c) for c in info[9]],
+        "best_cost": float(planner.get_best_cost()) if hasattr(planner, "get_best_cost") else None,
     }
 
 
@@ -69,7 +71,7 @@ def _load_yaml(name):
         return yaml.safe_load(f)
 
 
-def _search_simple(bidirectional=False):
+def _search_simple(bidirectional=False, mode=None):
     sys.path.insert(0, str(STANDALONE))
     from utils import get_map, resolve_map_dir
 
@@ -77,6 +79,8 @@ def _search_simple(bidirectional=False):
     info = cfg["experiment_info_default"]
     info["max_expansions"] = 800
     info["hysteresis"] = 1
+    if mode:
+        info["bidirectional_mode"] = mode
     node = info["node_info"]
     bitmap = get_map(
         cfg["map"]["name"],
@@ -124,6 +128,8 @@ RUNNERS = {
     # Bi-IGHA* in its default bidirectional_mode (deterministic): the two searches take turns and the goal
     # sampler is seeded, so a second process returns the same path.
     "simple_bi": lambda: _search_simple(bidirectional=True),
+    # fast mode: the searches run unsynchronised. Not deterministic, so it is only checked to finish and solve.
+    "simple_bi_fast": lambda: _search_simple(bidirectional=True, mode="fast"),
 }
 
 
@@ -150,7 +156,7 @@ def _run_process(name: str) -> dict:
 
 
 def _available(name: str) -> bool:
-    if name in ("simple", "simple_bi"):
+    if name in ("simple", "simple_bi", "simple_bi_fast"):
         return (
             STANDALONE / "Maps/generated_maps/multi_bottleneck/17_512.png"
         ).is_file()
@@ -174,6 +180,18 @@ def test_cpu_search_matches_across_processes(name):
     assert first["path"] == second["path"]
     assert first["controls"] == second["controls"]
     assert first["expansions"] == second["expansions"]
+
+
+def test_bi_fast_mode_solves():
+    if not _available("simple_bi_fast"):
+        pytest.skip("simple_bi_fast inputs are not on this machine")
+    for _ in range(3):  # a few runs, as each interleaves differently
+        result = _run_process("simple_bi_fast")
+        assert result["ok"] and result["rows"] > 0
+        # the best cost only ever falls, and the search reports the last one it recorded
+        costs = result["costs"]
+        assert all(b <= a for a, b in zip(costs, costs[1:])), "the best cost went up"
+        assert costs[-1] == result["best_cost"]
 
 
 if __name__ == "__main__":
