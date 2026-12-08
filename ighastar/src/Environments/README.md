@@ -17,6 +17,7 @@ Environments/
 │   ├── node.h             # Node and NodePtrCompare, included by every env
 │   ├── solve_2pbvp.h      # shared near-meet solver, geometric or mpc
 │   ├── trajectory_export.h # path and control tensors for get_best_path
+│   ├── progress_counters.h # counters for the required progress() method
 │   ├── lazy_index.h
 │   ├── kinematic.h
 │   ├── kinematic_cpu.h
@@ -175,6 +176,45 @@ elevation representation only and rejects 4D tensors.
   ```
   Controls for the same rows as the path tensor. `get_best_path_with_controls` calls this. Both writers live in `trajectory_export.h`. On a backward edge the stored poses are reversed and the controls are not; the control read undoes that so each control row matches its path row.
 
+**progress**
+  ```cpp
+  std::map<std::string, long long> progress() const;
+  ```
+  The environment's own counters. `search(..., progress=fn)` puts them under `report["env"]`
+  ([Search progress callback](#search-progress-callback)). It must be callable with no arguments and return
+  something pybind11 can convert, such as a `std::map` or a `py::dict`. `ighastar.cpp` checks this at compile
+  time: an environment without it fails to build with `The environment must define progress()`. A missing or
+  misspelled hook therefore cannot leave `"env"` silently empty.
+
+  Every built-in environment uses `ProgressCounters` from `progress_counters.h`. It reports `succ_calls` (vertices
+  expanded; a batch of M vertices counts M) and `successors` (successors returned), counted since the planner was
+  created:
+
+  ```cpp
+  #include "progress_counters.h"
+
+  class Environment {
+  public:
+    ProgressCounters progress_counters;
+    std::map<std::string, long long> progress() const { return progress_counters.report(); }
+
+    std::vector<std::shared_ptr<Node>> Succ(std::shared_ptr<Node> node, std::shared_ptr<Node> goal) {
+      std::vector<std::shared_ptr<Node>> neighbors;
+      // ... roll out and fill neighbors ...
+      progress_counters.count(1, neighbors.size());
+      return neighbors;
+    }
+  };
+  ```
+
+  Count once per vertex. If `Succ_batched` calls `Succ`, count in `Succ` only (`simple.h`). If `Succ` calls
+  `Succ_batched`, count in `Succ_batched` only, with `count(nodes.size(), total returned)` (`generic.h`). If both
+  do their own work, count in both (`kinematic.h`). With preemptive expansion on, a vertex served from its cache is
+  not expanded again, so `succ_calls` = expansions − preemptive hits + preemptive expansions. An environment can
+  return other counters instead or as well. In a `BiIGHAStar` `fast` search the other direction's report can call
+  `progress()` while this environment is expanding, so read only counters that are safe to read concurrently, such
+  as the `std::atomic`s in `ProgressCounters`.
+
 ### **Required Members**
 - `int time_direction;` - Direction of search: `1` for forward, `-1` for backward.
 - `int timesteps;` - Number of intermediate states between nodes.
@@ -327,13 +367,9 @@ Report keys:
 | `first_solution_expansion` | expansion count when the first solution was found, or `None` |
 | `level`, `Q_v`, `inactive_Q_v`, `Seen` | `IGHAStar`: the current level and queue sizes |
 | `forward`, `backward` | `BiIGHAStar`: a dict with `level`, `Q_v`, `inactive_Q_v` and `Seen` for each direction |
-| `env` | only if the environment defines `progress()`: its value (`BiIGHAStar`: `{"forward": ..., "backward": ...}`) |
+| `env` | the environment's `progress()` value: `succ_calls` and `successors` for the built-in environments (`BiIGHAStar`: `{"forward": ..., "backward": ...}`) |
 
-An environment can add its own counters by defining `progress()`, returning anything pybind11 can convert (for
-example a `std::map<std::string, double>` or a `py::dict`). It is detected at compile time: environments without
-it report nothing extra. It is called with the GIL held. In a `BiIGHAStar` `fast` search the other direction may be
-running at the same time, so `progress()` should only read counters that are safe to read concurrently (for
-example `std::atomic`).
+Every environment defines `progress()` ([Required Methods](#required-methods)). It is called with the GIL held.
 
 ---
 

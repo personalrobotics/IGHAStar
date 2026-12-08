@@ -20,9 +20,18 @@ size_t calc_hash(float *pose, const float *resolution) {
 
 constexpr int hash_dims = n_dims;
 #include "node.h"
+#include "progress_counters.h"
 #include "trajectory_export.h"
 
 class Environment {
+public:
+  // Required by IGHA*: search(..., progress=fn) reports this under "env".
+  ProgressCounters progress_counters;
+  std::map<std::string, long long> progress() const {
+    return progress_counters.report();
+  }
+
+private:
   int map_size_px, n_succ;
   float epsilon[n_dims];
   float step_size, map_res;
@@ -252,6 +261,7 @@ public:
         neighbors.push_back(neighbor);
       }
     }
+    progress_counters.count(1, neighbors.size());
     return neighbors;
   }
 

@@ -3,6 +3,7 @@
 import pathlib
 import sys
 
+import pytest
 import torch
 from torch.utils.cpp_extension import load
 
@@ -16,15 +17,13 @@ from ighastar.scripts.common_utils import (  # noqa: E402
 )
 
 
-def test_external_env_compiles_and_constructs():
+def _build(name, header, header_dir):
     src = pathlib.Path(BASE_DIR) / "src"
-    # Distinct name so this build never collides with a built-in extension.
-    tag = CXX_STD_FLAG.replace("-std=", "").replace("+", "x")
-    kernel = load(
-        name=f"ighastar_external_stub_2_1_2_{tag}",
+    return load(
+        name=name,
         sources=[str(src / "ighastar.cpp")],
         extra_include_paths=[
-            str(HERE),  # stub_external_env.h
+            str(header_dir),
             str(src / "Environments" / "include"),
             str(src / "utils"),
             str(src),
@@ -33,13 +32,31 @@ def test_external_env_compiles_and_constructs():
             CXX_STD_FLAG,
             "-O3",
             "-Wno-attributes",
-            env_header_flag("stub_external_env.h"),
+            env_header_flag(header),
             "-DN_DIMS=2",
             "-DN_CONT=1",
             "-DHASH_DIMS=2",
         ],
         verbose=False,
     )
+
+
+# Distinct names so these builds never collide with a built-in extension.
+TAG = CXX_STD_FLAG.replace("-std=", "").replace("+", "x")
+
+
+def test_external_env_without_progress_fails_to_build(tmp_path):
+    # progress() is required: without it the build must stop with a clear message, not report nothing.
+    stub = (HERE / "stub_external_env.h").read_text()
+    start = stub.index("  // Required progress hook")
+    end = stub.index("  float heuristic(")
+    (tmp_path / "stub_no_progress.h").write_text(stub[:start] + stub[end:])
+    with pytest.raises(Exception, match="must define progress"):
+        _build(f"ighastar_external_stub_no_progress_{TAG}", "stub_no_progress.h", tmp_path)
+
+
+def test_external_env_compiles_and_constructs():
+    kernel = _build(f"ighastar_external_stub_2_1_2_{TAG}", "stub_external_env.h", HERE)
     configs = {
         "experiment_info_default": {
             "state_dim": 2,

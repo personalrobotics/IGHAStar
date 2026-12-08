@@ -20,17 +20,18 @@ namespace progress {
 namespace py = pybind11;
 using clock = std::chrono::steady_clock;
 
-// An environment may define progress() returning anything pybind11 can cast
-// (a py::dict, a std::map<std::string, double>, ...). Its value is reported
-// under "env". Environments without it report nothing extra.
+// Every environment must define progress(): callable with no arguments, and
+// returning something pybind11 can convert (a std::map<std::string, long long>,
+// a py::dict, ...). Its value is reported under "env". ighastar.cpp checks this
+// at compile time, so a missing or misspelled hook fails the build instead of
+// silently reporting nothing. progress_counters.h has a ready-made counter.
 template <class E, class = void> struct has_env_progress : std::false_type {};
 template <class E>
 struct has_env_progress<E, std::void_t<decltype(std::declval<E &>().progress())>>
-    : std::true_type {};
+    : std::bool_constant<!std::is_void_v<decltype(std::declval<E &>().progress())>> {};
 
 template <class E> void add_env(py::dict &d, const char *key, E *env) {
-  if constexpr (has_env_progress<E>::value)
-    d[key] = env->progress(); // the accessor takes Python objects and STL values
+  d[key] = env->progress(); // the accessor takes Python objects and STL values
 }
 
 class Timer {

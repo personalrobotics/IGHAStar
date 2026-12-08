@@ -39,6 +39,13 @@ static float us_since(std::chrono::high_resolution_clock::time_point t0) {
 }
 #include "utils/sampling_utils.h"
 #include "utils/progress.h"
+static_assert(progress::has_env_progress<Environment>::value,
+              "The environment must define progress(): a method callable with "
+              "no arguments that returns counters pybind11 can convert, for "
+              "example std::map<std::string, long long>. search(..., "
+              "progress=fn) reports it under \"env\". See "
+              "Environments/README.md (Search progress callback) and "
+              "Environments/include/progress_counters.h.");
 #include "utils/tree_utils.h"
 #include "utils/tree_utils.cpp"
 #include <chrono>
@@ -1303,12 +1310,10 @@ public:
       d["first_solution_expansion"] = first >= 0 ? py::cast(first) : py::none();
       d["forward"] = counts(forward_counts);
       d["backward"] = counts(backward_counts);
-      if constexpr (progress::has_env_progress<Environment>::value) {
-        py::dict e;
-        progress::add_env(e, "forward", forward_search->env);
-        progress::add_env(e, "backward", backward_search->env);
-        d["env"] = e;
-      }
+      py::dict e;
+      progress::add_env(e, "forward", forward_search->env);
+      progress::add_env(e, "backward", backward_search->env);
+      d["env"] = e;
     });
   }
 

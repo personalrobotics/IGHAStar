@@ -199,6 +199,8 @@ planner.search(start, goal, world, max_expansions, hysteresis, False, progress=s
 ```
 
 The callback receives a copy of the search state and its return value is ignored, so it cannot change the search.
+Each report also carries the environment's counters under `"env"` (`succ_calls` and `successors` for the built-in
+environments).
 It runs on the search thread. See [Environments/README.md](ighastar/src/Environments/README.md#search-progress-callback)
 for the report keys.
 

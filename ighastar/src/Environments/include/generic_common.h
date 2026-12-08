@@ -64,6 +64,10 @@ protected:
   int n_succ; // branching factor K (controls applied per expansion)
 
 public:
+  // No progress() here: each environment built on this base defines its own
+  // (required by IGHA*), so one that counts nothing cannot inherit a silent
+  // default. generic.h and generic_torch.h count in Succ_batched.
+
   // Fields referenced by the planning core / bidirectional machinery.
   int timesteps;
   int time_direction;

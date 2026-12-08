@@ -14,8 +14,10 @@ public:
   Environment(const py::dict &config, int time_direction_ = 1)
       : GenericEnvironmentBase(config, time_direction_) {}
 
-  // Optional progress hook: reported under "env" by search(..., progress=fn).
-  // A py::dict here; simple.h-style STL values (std::map) work the same way.
+  // Required progress hook: reported under "env" by search(..., progress=fn).
+  // A py::dict here; the built-in environments return a std::map
+  // (progress_counters.h). test_external_env.py removes this method to check
+  // that a build without it fails.
   py::dict progress() const {
     py::dict d;
     d["probe"] = 1.0;

@@ -224,3 +224,20 @@ def test_interval_holds_when_the_gil_is_busy(bidirectional):
     assert len(during) >= 3
     gaps = [b - a for a, b in zip(during, during[1:])]
     assert min(gaps) >= every - 5e-4, f"two reports {min(gaps) * 1e3:.2f} ms apart, interval {every * 1e3:.0f} ms"
+
+
+@pytest.mark.parametrize("build,bidirectional", CASES)
+def test_env_counters_count_the_expansions(build, bidirectional):
+    # Every environment must define progress(); the built-in ones count the vertices they expand. A fresh planner,
+    # because the counters run since the planner was created. These configs leave preemption off, so every
+    # expansion calls the environment once.
+    planner, args = _problem(build, bidirectional)
+    reports = []
+    assert planner.search(*args, progress=reports.append, progress_every_s=0.0)
+    env = reports[-1]["env"]
+    directions = [env["forward"], env["backward"]] if bidirectional else [env]
+    assert sum(d["succ_calls"] for d in directions) == reports[-1]["expansions"]
+    assert all(d["successors"] >= 0 for d in directions)
+    calls = [sum(d["succ_calls"] for d in ([r["env"]["forward"], r["env"]["backward"]] if bidirectional else [r["env"]]))
+             for r in reports]
+    assert calls == sorted(calls)

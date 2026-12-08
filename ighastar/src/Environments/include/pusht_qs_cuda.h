@@ -46,9 +46,18 @@ inline size_t calc_hash(float *pose, const float *resolution) {
 }
 
 #include "node.h"
+#include "progress_counters.h"
 #include "trajectory_export.h"
 
 class Environment {
+public:
+  // Required by IGHA*: search(..., progress=fn) reports this under "env".
+  ProgressCounters progress_counters;
+  std::map<std::string, long long> progress() const {
+    return progress_counters.report();
+  }
+
+private:
   int n_succ;
   int n_substeps;
   int n_directions;
@@ -357,8 +366,10 @@ public:
                       d_valid, blocks, threads, stream);
     for (int i = 0; i < n_succ; i++)
       valid[i] = valid_b[i] ? 1 : 0;
-    return neighbors_from_rollouts(node, goal, actions, next_states,
-                                   intermediates, valid);
+    auto neighbors = neighbors_from_rollouts(node, goal, actions, next_states,
+                                             intermediates, valid);
+    progress_counters.count(1, neighbors.size());
+    return neighbors;
   }
 
   std::vector<std::vector<std::shared_ptr<Node>>>
@@ -416,6 +427,10 @@ public:
       results[i] = neighbors_from_rollouts(nodes[i], goal, acts, next_states,
                                            inter, valid_c);
     }
+    long long returned = 0; // M == 1 went through Succ, which counts itself
+    for (const auto &r : results)
+      returned += static_cast<long long>(r.size());
+    progress_counters.count(M, returned);
     return results;
   }
 
