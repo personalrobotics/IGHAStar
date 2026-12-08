@@ -8,6 +8,7 @@ reports, and the final report is made on the caller's thread.
 import copy
 import pathlib
 import sys
+import time
 
 import pytest
 import torch
@@ -25,7 +26,7 @@ SIMPLE_MAP = STANDALONE / "Maps/generated_maps/multi_bottleneck/17_512.png"
 CASES = [(b, bi) for b in ("simple", "generic_torch") for bi in (False, True)]
 
 
-def _problem(build, bidirectional):
+def _problem(build, bidirectional, mode=None):
     """(planner, args): planner.search(*args) solves a problem that changes level many times."""
     if build == "simple":
         if not SIMPLE_MAP.is_file():
@@ -34,6 +35,8 @@ def _problem(build, bidirectional):
 
         with open(STANDALONE / "Configs" / "simple_example.yml") as f:
             cfg = copy.deepcopy(yaml.safe_load(f))
+        if mode:
+            cfg["experiment_info_default"]["bidirectional_mode"] = mode
         node = cfg["experiment_info_default"]["node_info"]
         bitmap = get_map(cfg["map"]["name"], resolve_map_dir(cfg["map"]["dir"]), cfg["map"]["size"], node)
         # ~2k expansions, tens of level switches, more than one solution
@@ -50,10 +53,10 @@ def _problem(build, bidirectional):
 _planners = {}
 
 
-def planner_and_args(build, bidirectional):
-    key = (build, bidirectional)
+def planner_and_args(build, bidirectional, mode=None):
+    key = (build, bidirectional, mode)
     if key not in _planners:
-        _planners[key] = _problem(build, bidirectional)
+        _planners[key] = _problem(build, bidirectional, mode)
     return _planners[key]
 
 
@@ -140,3 +143,34 @@ def test_callback_exception_propagates(build, bidirectional, when):
 def test_bad_interval_is_refused(bidirectional, every):
     with pytest.raises(ValueError, match="progress_every_s"):
         _search("generic_torch", bidirectional, progress_every_s=every)
+
+
+def test_reused_planner_reports_this_search_only():
+    # Deterministic BiIGHAStar: forward makes the first report, before backward has taken a step. Its backward
+    # counts must be this search's starting state, not where the previous search ended.
+    planner, args = planner_and_args("simple", True)
+    planner.search(*args, progress=lambda r: None, progress_every_s=0.0)
+    reports = []
+    planner.search(*args, progress=reports.append, progress_every_s=0.0)
+    assert reports[0]["backward"]["Seen"] == 0
+    assert reports[0]["forward"]["Seen"] == 1
+
+
+def test_fast_mode_reports_are_delivered_one_at_a_time_in_order():
+    planner, args = planner_and_args("simple", True, mode="fast")
+    for _ in range(3):  # each run interleaves differently
+        reports, active, overlaps = [], [0], [0]
+
+        def fn(report):
+            active[0] += 1
+            overlaps[0] += active[0] > 1
+            time.sleep(0.0002)  # releases the GIL: the other search thread may try to report now
+            reports.append(report)
+            active[0] -= 1
+
+        assert planner.search(*args, progress=fn, progress_every_s=0.0)
+        assert overlaps[0] == 0
+        expansions = [r["expansions"] for r in reports]
+        assert expansions == sorted(expansions)
+        costs = [r["best_cost"] for r in reports if r["best_cost"] is not None]
+        assert costs == sorted(costs, reverse=True)

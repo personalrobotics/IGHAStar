@@ -1266,8 +1266,13 @@ public:
   }
 
   // One progress report, from either search thread or, for the final one,
-  // the caller. The values are copied before the GIL is taken.
+  // the caller. The values are copied before the GIL is taken. In fast mode
+  // both threads can get here at once: claim() makes the copies and the calls
+  // happen one at a time, in order, and skips a report while one is in flight.
   void report_progress(bool final) {
+    const auto claim = progress_timer.claim(final);
+    if (!claim.owns_lock())
+      return;
     const int expansions = total_expansions.load();
     float best;
     size_t solutions;
@@ -1988,6 +1993,8 @@ public:
         std::lock_guard<std::mutex> lock(profiling_lists_mutex);
         overhead_time += level_us / total_nodes;
       }
+      if (progress_timer.on())
+        publish_counts(search, is_forward); // after pruning, also if this search is now exhausted
       // Check if search is exhausted
       if (debug) {
         log_stream << "check if search is exhausted" << std::endl;
@@ -2010,8 +2017,6 @@ public:
         max_level_profile = std::max(max_level_profile, search->level);
         expansion_list.push_back(total_expansions.load());
       }
-      if (progress_timer.on())
-        publish_counts(search, is_forward); // the new level and queue sizes
       // if running naive:
       if (debug) {
         log_stream << "check if running naive" << std::endl;
@@ -2161,6 +2166,10 @@ public:
     }
     // Timed before the workers start, so nothing here races with them.
     init_time = us_since(init_t0);
+    if (progress_timer.on()) { // a report must not show the previous search
+      publish_counts(forward_search, true);
+      publish_counts(backward_search, false);
+    }
     if (debug) {
       std::cout << "Initialization time: " << init_time << " microseconds"
                 << std::endl;

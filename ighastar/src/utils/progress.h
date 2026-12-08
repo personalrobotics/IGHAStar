@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -29,7 +30,7 @@ struct has_env_progress<E, std::void_t<decltype(std::declval<E &>().progress())>
 
 template <class E> void add_env(py::dict &d, const char *key, E *env) {
   if constexpr (has_env_progress<E>::value)
-    d[key] = py::cast(env->progress());
+    d[key] = env->progress(); // the accessor takes Python objects and STL values
 }
 
 class Timer {
@@ -66,6 +67,18 @@ public:
     }
     return false;
   }
+  // Taken before a report copies the search state and held until fn returns,
+  // so reports are delivered one at a time and in the order they were taken.
+  // wait=false (a report during the search) gives up if another report is in
+  // flight: that report is simply skipped.
+  std::unique_lock<std::mutex> claim(bool wait) {
+    std::unique_lock<std::mutex> lock(busy_, std::defer_lock);
+    if (wait)
+      lock.lock();
+    else
+      lock.try_lock();
+    return lock;
+  }
   // Call fn(d) with the GIL held; fill(d) builds the dict. A Python exception
   // raised by fn propagates as py::error_already_set.
   template <class Fill> void report(Fill &&fill) {
@@ -81,6 +94,7 @@ private:
   clock::rep every_ = 0;
   clock::time_point t0_;
   std::atomic<clock::rep> next_{0};
+  std::mutex busy_;
 };
 
 // Clears the timer when search_adapter returns or throws, so a later search

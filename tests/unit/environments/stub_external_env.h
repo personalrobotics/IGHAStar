@@ -6,9 +6,7 @@
 #include <generic_common.h>
 
 #include <cmath>
-#include <map>
 #include <memory>
-#include <string>
 #include <vector>
 
 class Environment : public GenericEnvironmentBase {
@@ -17,7 +15,12 @@ public:
       : GenericEnvironmentBase(config, time_direction_) {}
 
   // Optional progress hook: reported under "env" by search(..., progress=fn).
-  std::map<std::string, double> progress() const { return {{"probe", 1.0}}; }
+  // A py::dict here; simple.h-style STL values (std::map) work the same way.
+  py::dict progress() const {
+    py::dict d;
+    d["probe"] = 1.0;
+    return d;
+  }
 
   float heuristic(float *pose, float *goal) {
     float s = 0.0f;

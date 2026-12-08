@@ -305,7 +305,9 @@ planner.search(start, goal, world, expansion_limit, hysteresis_threshold, ignore
 - `fn` only observes. `report` is a dict copied from the search state, and the return value of `fn` is ignored,
   so a search with a callback returns the same path, cost and profiler lists as one without.
 - `fn` runs on the search thread, so a slow callback slows the search. In `BiIGHAStar` one of the two search
-  threads makes each report, and the final report runs on the caller's thread.
+  threads makes each report, and the final report runs on the caller's thread. Reports are delivered one at a
+  time and in order. In a `fast` search, a report that comes due while the previous one is still running is
+  skipped.
 - `fn` must not call the planner's methods: use the report dict, and read results after `search` returns. In a
   `BiIGHAStar` `fast` search the other thread keeps changing those results while `fn` runs.
 - It works whether or not the build sets `IGHASTAR_RELEASES_GIL`: the report takes the GIL itself. An exception
