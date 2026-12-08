@@ -152,6 +152,26 @@ public:
   bool save_pruned_vertices = false;
   std::vector<std::shared_ptr<Node>> pruned;
 
+  // Test hook (tests/unit/planner/test_pruned_vertices_freed.py): with
+  // watch_pruned set, each pruned vertex is watched through a weak_ptr, and
+  // live_pruned() returns (still alive, watched). A vertex on a recorded path
+  // (paths: best_path_list, every solution found) is meant to stay alive, so
+  // it is not counted.
+  bool watch_pruned = false;
+  std::vector<std::weak_ptr<Node>> pruned_watch;
+  std::pair<int, int> live_pruned(
+      const std::vector<std::vector<std::shared_ptr<Node>>> &paths) const {
+    std::unordered_set<const Node *> on_paths;
+    for (const auto &path : paths)
+      for (const auto &node : path)
+        on_paths.insert(node.get());
+    int n = 0;
+    for (const auto &w : pruned_watch)
+      if (auto node = w.lock())
+        n += on_paths.count(node.get()) == 0;
+    return {n, static_cast<int>(pruned_watch.size())};
+  }
+
   // Drop every preemptive cache (and the stash), breaking the parent <-> child
   // reference cycles of the caches no search consumed.
   void release_preemptive_caches() {
@@ -275,6 +295,7 @@ public:
     preemptive_hits = 0;
     at_least_one_expansion = false;
     pruned.clear();
+    pruned_watch.clear();
   }
 
   // activate method for HA*M
@@ -422,6 +443,17 @@ public:
   void combine_Q_v_and_prune(
       std::vector<std::shared_ptr<Node>> *released = nullptr) {
     auto level_t0 = std::chrono::high_resolution_clock::now();
+    std::vector<std::shared_ptr<Node>> pruned_here;
+    auto prune = [&](const std::shared_ptr<Node> &node) {
+      release_from_V(node);
+      pruned_here.push_back(node);
+      if (released)
+        released->push_back(node);
+      if (save_pruned_vertices)
+        pruned.push_back(node);
+      if (watch_pruned)
+        pruned_watch.push_back(node);
+    };
     // combine Q_v and inactive_Q_v
     igha::unordered_set<std::shared_ptr<Node>> new_inactive_Q_v;
     igha::unordered_set<size_t> new_inactive_Q_v_hash;
@@ -436,11 +468,7 @@ public:
         new_inactive_Q_v.insert(node);
         new_inactive_Q_v_hash.insert(node->hash);
       } else {
-        release_from_V(node);
-        if (released)
-          released->push_back(node);
-        if (save_pruned_vertices)
-          pruned.push_back(node);
+        prune(node);
       }
     }
     for (std::shared_ptr<Node> node : inactive_Q_v) {
@@ -449,11 +477,7 @@ public:
         new_inactive_Q_v.insert(node);
         new_inactive_Q_v_hash.insert(node->hash);
       } else {
-        release_from_V(node);
-        if (released)
-          released->push_back(node);
-        if (save_pruned_vertices)
-          pruned.push_back(node);
+        prune(node);
       }
     }
     // now delete the old inactive_Q_v and inactive_Q_v_hash
@@ -461,7 +485,44 @@ public:
     inactive_Q_v_hash.clear();
     inactive_Q_v = new_inactive_Q_v;
     inactive_Q_v_hash = new_inactive_Q_v_hash;
+    release_from_preemption(pruned_here);
     level_combine_time += us_since(level_t0);
+  }
+
+  // Preemption also holds pruned vertices: the stash, preexpanded_nodes, and
+  // the parent <-> child cycle of an unused cached_succ. Drop all three so the
+  // vertices are freed, as release_from_V does for V. This leaves the search
+  // unchanged (admissible heuristic): a child c of a pruned u has
+  // f_c >= f_u >= Omega on any path that reaches the goal, so the post-search
+  // pass would skip it too.
+  void release_from_preemption(const std::vector<std::shared_ptr<Node>> &gone_nodes) {
+    if (!preemptive_enabled || gone_nodes.empty())
+      return;
+    igha::unordered_set<const Node *> gone;
+    for (const auto &node : gone_nodes) {
+      gone.insert(node.get());
+      node->cached_succ.clear(); // breaks the cycle: the children are freed
+      node->preexpanded = false;
+    }
+    auto is_gone = [&](const std::shared_ptr<Node> &n) {
+      return gone.count(n.get()) > 0;
+    };
+    preexpanded_nodes.erase(std::remove_if(preexpanded_nodes.begin(),
+                                           preexpanded_nodes.end(), is_gone),
+                            preexpanded_nodes.end());
+    unexpanded_stash.erase(std::remove_if(unexpanded_stash.begin(),
+                                          unexpanded_stash.end(), is_gone),
+                           unexpanded_stash.end());
+    if (stash_best_first) {
+      std::vector<std::shared_ptr<Node>> keep;
+      while (!stash_pq.empty()) {
+        if (!is_gone(stash_pq.top()))
+          keep.push_back(stash_pq.top());
+        stash_pq.pop();
+      }
+      for (auto &n : keep)
+        stash_pq.push(n);
+    }
   }
 
   void change_resolution_g_update() {
@@ -2119,6 +2180,17 @@ public:
 
   float get_best_cost() { return shared_Omega.load(); }
 
+  // Test hook: IGHAStar::watch_pruned / live_pruned for both directions.
+  void set_watch_pruned(bool watch) {
+    forward_search->watch_pruned = watch;
+    backward_search->watch_pruned = watch;
+  }
+  std::pair<int, int> live_pruned() const {
+    auto f = forward_search->live_pruned(best_path_list);
+    auto b = backward_search->live_pruned(best_path_list);
+    return {f.first + b.first, f.second + b.second};
+  }
+
   // Total vertices expanded preemptively across both search directions.
   long get_preemptive_expansions() {
     return forward_search->preemptive_expansions +
@@ -2255,6 +2327,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_level_history", &IGHAStar::get_level_history)
       .def("get_first_goal_level", &IGHAStar::get_first_goal_level)
       .def("get_search_tree", &IGHAStar::get_search_tree)
+      // test hooks (tests/unit/planner/test_pruned_vertices_freed.py)
+      .def("_watch_pruned",
+           [](IGHAStar &self, bool watch) { self.watch_pruned = watch; })
+      .def("_live_pruned",
+           [](const IGHAStar &self) { return self.live_pruned(self.best_path_list); })
       .def("record_solution_trajectory",
            [](IGHAStar &self) {
              const float *goal_pose = self.goal_node_saved
@@ -2304,6 +2381,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_preemptive_expansions",
            &BiIGHAStar::get_preemptive_expansions)
       .def("get_search_tree", &BiIGHAStar::get_search_tree)
+      // test hooks (tests/unit/planner/test_pruned_vertices_freed.py)
+      .def("_watch_pruned", &BiIGHAStar::set_watch_pruned)
+      .def("_live_pruned", &BiIGHAStar::live_pruned)
       // test hook (tests/unit/planner/test_bi_publish_race.py); clears the result
       .def("_stress_publish_better_path",
            &BiIGHAStar::stress_publish_better_path, py::arg("n_threads"),
