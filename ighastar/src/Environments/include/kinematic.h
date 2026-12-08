@@ -478,6 +478,7 @@ public:
     if (d_costmap == nullptr || d_heightmap == nullptr) {
       std::cerr << "Error: CUDA memory not allocated. Call set_world() first."
                 << std::endl;
+      progress_counters.count(1, 0); // the planner still counts this expansion
       return neighbors;
     }
 
@@ -592,6 +593,7 @@ public:
     if (d_costmap == nullptr || d_heightmap == nullptr) {
       std::cerr << "Error: CUDA memory not allocated. Call set_world() first."
                 << std::endl;
+      progress_counters.count(M, 0); // the planner still counts these expansions
       return results;
     }
 

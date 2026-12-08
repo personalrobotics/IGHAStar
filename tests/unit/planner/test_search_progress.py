@@ -241,3 +241,18 @@ def test_env_counters_count_the_expansions(build, bidirectional):
     calls = [sum(d["succ_calls"] for d in ([r["env"]["forward"], r["env"]["backward"]] if bidirectional else [r["env"]]))
              for r in reports]
     assert calls == sorted(calls)
+
+
+def test_env_counters_count_an_expansion_with_no_controls():
+    # A control sampler that returns no controls: each expansion asks the environment, which returns no successors.
+    # The environment must still count the vertex, as the planner counts the expansion. (generic_torch refuses an
+    # empty control set when the planner is built.)
+    build = "generic"
+    cbs = gp.callbacks(sample_controls=lambda: torch.zeros(0, 2))
+    planner = create_planner(gp.make_configs(build, cbs, num_controls=0), bidirectional=False)
+    reports = []
+    planner.search(gp.START.clone(), torch.zeros(2), torch.zeros(1), 100, 20, True,
+                   progress=reports.append, progress_every_s=0.0)
+    final = reports[-1]
+    assert final["expansions"] >= 1
+    assert final["env"] == {"succ_calls": final["expansions"], "successors": 0}

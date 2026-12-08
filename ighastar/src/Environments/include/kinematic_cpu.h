@@ -351,10 +351,12 @@ public:
     // Individual safety checks for initialized maps
     if (!h_costmap) {
       printf("ERROR: h_costmap pointer is null\n");
+      progress_counters.count(1, 0); // the planner still counts this expansion
       return neighbors; // Return empty vector if maps not initialized
     }
     if (!h_heightmap) {
       printf("ERROR: h_heightmap pointer is null\n");
+      progress_counters.count(1, 0); // the planner still counts this expansion
       return neighbors; // Return empty vector if maps not initialized
     }
 

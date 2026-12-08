@@ -172,6 +172,7 @@ public:
                               : fixed_controls;
     int K = static_cast<int>(controls_t.size(0));
     if (K == 0) {
+      progress_counters.count(M, 0); // the planner still counts these expansions
       return std::vector<std::vector<std::shared_ptr<Node>>>(M);
     }
     const float *cp = controls_t.data_ptr<float>();

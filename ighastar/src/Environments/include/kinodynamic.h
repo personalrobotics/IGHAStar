@@ -610,6 +610,7 @@ public:
     if (!world_ready()) {
       std::cerr << "Error: CUDA memory not allocated. Call set_world() first."
                 << std::endl;
+      progress_counters.count(1, 0); // the planner still counts this expansion
       return neighbors;
     }
 
@@ -723,6 +724,7 @@ public:
     if (!world_ready()) {
       std::cerr << "Error: CUDA memory not allocated. Call set_world() first."
                 << std::endl;
+      progress_counters.count(M, 0); // the planner still counts these expansions
       return results;
     }
 
