@@ -42,9 +42,18 @@ size_t calc_hash(float *pose, const float *resolution) {
 }
 
 #include "node.h"
+#include "progress_counters.h"
 #include "trajectory_export.h"
 
 class Environment {
+public:
+  // search(..., progress=fn) reports this under "env" (Environments/README.md).
+  ProgressCounters progress_counters;
+  std::map<std::string, long long> progress() const {
+    return progress_counters.report();
+  }
+
+private:
   int map_size_px, threads, blocks, n_succ, patch_length_px, patch_width_px;
   float epsilon[n_dims];
   float *d_heightmap, *d_costmap;
@@ -469,6 +478,7 @@ public:
     if (d_costmap == nullptr || d_heightmap == nullptr) {
       std::cerr << "Error: CUDA memory not allocated. Call set_world() first."
                 << std::endl;
+      progress_counters.count(1, 0); // the planner still counts this expansion
       return neighbors;
     }
 
@@ -523,6 +533,7 @@ public:
       }
     }
 
+    progress_counters.count(1, neighbors.size());
     return neighbors;
   }
 
@@ -582,6 +593,7 @@ public:
     if (d_costmap == nullptr || d_heightmap == nullptr) {
       std::cerr << "Error: CUDA memory not allocated. Call set_world() first."
                 << std::endl;
+      progress_counters.count(M, 0); // the planner still counts these expansions
       return results;
     }
 
@@ -660,6 +672,10 @@ public:
     }
 
     delete[] valid;
+    long long returned = 0;
+    for (const auto &r : results)
+      returned += static_cast<long long>(r.size());
+    progress_counters.count(M, returned);
     return results;
   }
 

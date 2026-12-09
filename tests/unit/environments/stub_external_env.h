@@ -14,6 +14,16 @@ public:
   Environment(const py::dict &config, int time_direction_ = 1)
       : GenericEnvironmentBase(config, time_direction_) {}
 
+  // Progress hook: reported under "env" by search(..., progress=fn).
+  // A py::dict here; the built-in environments return a std::map
+  // (progress_counters.h). test_external_env.py removes this method to check
+  // that a search without it warns and reports no "env".
+  py::dict progress() const {
+    py::dict d;
+    d["probe"] = 1.0;
+    return d;
+  }
+
   float heuristic(float *pose, float *goal) {
     float s = 0.0f;
     for (int i = 0; i < n_dims; i++) {

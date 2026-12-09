@@ -39,6 +39,7 @@ inline size_t calc_hash(float *pose, const float *resolution) {
 
 #define NODE_NFLAGS kNumTees
 #include "node.h"
+#include "progress_counters.h"
 #include "trajectory_export.h"
 
 // A stored trajectory matches this query when its goal is within tolerance
@@ -105,6 +106,14 @@ inline bool traj_filter_self_check() {
 }
 
 class Environment {
+public:
+  // search(..., progress=fn) reports this under "env" (Environments/README.md).
+  ProgressCounters progress_counters;
+  std::map<std::string, long long> progress() const {
+    return progress_counters.report();
+  }
+
+private:
   int n_succ;
   int n_substeps;
   int n_directions;
@@ -867,6 +876,7 @@ public:
           node, goal, &actions[i * n_cont], &next_states[i * n_dims],
           &intermediates[i * timesteps * n_dims]));
     }
+    progress_counters.count(1, neighbors.size());
     return neighbors;
   }
 

@@ -59,9 +59,18 @@ size_t calc_hash(float *pose, const float *resolution) {
 }
 
 #include "node.h"
+#include "progress_counters.h"
 #include "trajectory_export.h"
 
 class Environment {
+public:
+  // search(..., progress=fn) reports this under "env" (Environments/README.md).
+  ProgressCounters progress_counters;
+  std::map<std::string, long long> progress() const {
+    return progress_counters.report();
+  }
+
+private:
   int map_size_px, threads, blocks, n_succ, patch_length_px, patch_width_px;
   float epsilon[n_dims];
   float *h_heightmap, *h_costmap; // CPU versions
@@ -342,10 +351,12 @@ public:
     // Individual safety checks for initialized maps
     if (!h_costmap) {
       printf("ERROR: h_costmap pointer is null\n");
+      progress_counters.count(1, 0); // the planner still counts this expansion
       return neighbors; // Return empty vector if maps not initialized
     }
     if (!h_heightmap) {
       printf("ERROR: h_heightmap pointer is null\n");
+      progress_counters.count(1, 0); // the planner still counts this expansion
       return neighbors; // Return empty vector if maps not initialized
     }
 
@@ -393,6 +404,7 @@ public:
       }
     }
 
+    progress_counters.count(1, neighbors.size());
     return neighbors;
   }
 

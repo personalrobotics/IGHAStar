@@ -17,6 +17,7 @@ Environments/
 │   ├── node.h             # Node and NodePtrCompare, included by every env
 │   ├── solve_2pbvp.h      # shared near-meet solver, geometric or mpc
 │   ├── trajectory_export.h # path and control tensors for get_best_path
+│   ├── progress_counters.h # counters for the progress() method
 │   ├── lazy_index.h
 │   ├── kinematic.h
 │   ├── kinematic_cpu.h
@@ -175,6 +176,54 @@ elevation representation only and rejects 4D tensors.
   ```
   Controls for the same rows as the path tensor. `get_best_path_with_controls` calls this. Both writers live in `trajectory_export.h`. On a backward edge the stored poses are reversed and the controls are not; the control read undoes that so each control row matches its path row.
 
+**progress** (optional, but warned about when missing)
+  ```cpp
+  std::map<std::string, long long> progress() const;
+  ```
+  The environment's own counters. `search(..., progress=fn)` puts them under `report["env"]`
+  ([Search progress callback](#search-progress-callback)). It must be callable with no arguments and return
+  something pybind11 can convert, such as a `std::map` or a `py::dict`. An environment without it still builds,
+  and its progress reports still arrive, but without `"env"`. A `search` given a callback then prints a Python
+  `UserWarning`:
+
+  ```
+  UserWarning: IGHA*: this environment does not define progress(), so the progress reports will not include its
+  counters (report["env"]). Define progress() in the environment to add them: see Environments/README.md (Search
+  progress callback) and Environments/include/progress_counters.h.
+  ```
+
+  So a missing or misspelled hook is not silent. Python's warning filters apply: it is shown once per calling line,
+  and it can be silenced, or turned into an error with `warnings.simplefilter("error")`.
+
+  Every built-in environment uses `ProgressCounters` from `progress_counters.h`. It reports `succ_calls` (vertices
+  expanded; a batch of M vertices counts M) and `successors` (successors returned), counted since the planner was
+  created:
+
+  ```cpp
+  #include "progress_counters.h"
+
+  class Environment {
+  public:
+    ProgressCounters progress_counters;
+    std::map<std::string, long long> progress() const { return progress_counters.report(); }
+
+    std::vector<std::shared_ptr<Node>> Succ(std::shared_ptr<Node> node, std::shared_ptr<Node> goal) {
+      std::vector<std::shared_ptr<Node>> neighbors;
+      // ... roll out and fill neighbors ...
+      progress_counters.count(1, neighbors.size());
+      return neighbors;
+    }
+  };
+  ```
+
+  Count once per vertex. If `Succ_batched` calls `Succ`, count in `Succ` only (`simple.h`). If `Succ` calls
+  `Succ_batched`, count in `Succ_batched` only, with `count(nodes.size(), total returned)` (`generic.h`). If both
+  do their own work, count in both (`kinematic.h`). With preemptive expansion on, a vertex served from its cache is
+  not expanded again, so `succ_calls` = expansions − preemptive hits + preemptive expansions. An environment can
+  return other counters instead or as well. In a `BiIGHAStar` `fast` search the other direction's report can call
+  `progress()` while this environment is expanding, so read only counters that are safe to read concurrently, such
+  as the `std::atomic`s in `ProgressCounters`.
+
 ### **Required Members**
 - `int time_direction;` - Direction of search: `1` for forward, `-1` for backward.
 - `int timesteps;` - Number of intermediate states between nodes.
@@ -288,6 +337,49 @@ A compile smoke for an out-of-tree header lives in
 
 Give each distinct build its own `name`: torch caches extensions by name, and IGHA*'s classes are
 `py::module_local`, so several builds can be loaded in one process.
+
+## Search progress callback
+
+`IGHAStar.search` and `BiIGHAStar.search` take two optional arguments:
+
+```python
+planner.search(start, goal, world, expansion_limit, hysteresis_threshold, ignore_goal_validity,
+               progress=fn, progress_every_s=10.0)
+```
+
+- `fn(report)` is called at most once every `progress_every_s` seconds, counted from when it was last called
+  (`0` reports after every expansion), and once more when the search ends. `report["final"]` is `True` only for that last call. Its numbers match what the
+  planner returns afterwards (`get_profiler_info()`, `get_path_list()`): for `IGHAStar` it comes after the
+  post-search goal check.
+- `fn` only observes. `report` is a dict copied from the search state, and the return value of `fn` is ignored,
+  so a search with a callback returns the same path, cost and profiler lists as one without.
+- `fn` runs on the search thread, so a slow callback slows the search. In `BiIGHAStar` one of the two search
+  threads makes each report, and the final report runs on the caller's thread. Reports are delivered one at a
+  time and in order. In a `fast` search, a report that comes due while the previous one is still running is
+  skipped.
+- `fn` must not call the planner's methods: use the report dict, and read results after `search` returns. In a
+  `BiIGHAStar` `fast` search the other thread keeps changing those results while `fn` runs.
+- It works whether or not the build sets `IGHASTAR_RELEASES_GIL`: the report takes the GIL itself. An exception
+  raised in `fn` ends the search and propagates out of `search`, from either `BiIGHAStar` thread.
+- Without `progress`, nothing changes. A negative `progress_every_s` raises `ValueError`.
+
+Report keys:
+
+| Key | Meaning |
+|---|---|
+| `final` | `True` for the report made when the search ends |
+| `elapsed_s` | seconds since `search` started |
+| `expansions` | expansions so far (`BiIGHAStar`: both directions) |
+| `switches` | level switches so far |
+| `best_cost` | cost of the best solution, `None` before the first one. It never increases. |
+| `solutions` | number of solutions found (`len(get_path_list())` at the end) |
+| `first_solution_expansion` | expansion count when the first solution was found, or `None` |
+| `level`, `Q_v`, `inactive_Q_v`, `Seen` | `IGHAStar`: the current level and queue sizes |
+| `forward`, `backward` | `BiIGHAStar`: a dict with `level`, `Q_v`, `inactive_Q_v` and `Seen` for each direction |
+| `env` | the environment's `progress()` value: `succ_calls` and `successors` for the built-in environments (`BiIGHAStar`: `{"forward": ..., "backward": ...}`). Absent if the environment has no `progress()`. |
+
+`progress()` is described under [Required Methods](#required-methods). Without it, `search` warns when given a
+callback. It is called with the GIL held.
 
 ---
 

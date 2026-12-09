@@ -10,9 +10,19 @@
 //   - goal_test(state[n_dims]) -> bool
 //   - sample_goals(start[n_dims], goal[n_dims]) -> [N, n_dims]  (optional)
 #include <generic_common.h>
+#include "progress_counters.h"
 #include <stdexcept>
 
 class Environment : public GenericEnvironmentBase {
+public:
+  // search(..., progress=fn) reports this under "env" (Environments/README.md).
+  // Counted in Succ_batched (Succ goes through it).
+  ProgressCounters progress_counters;
+  std::map<std::string, long long> progress() const {
+    return progress_counters.report();
+  }
+
+private:
   // User-provided Python callbacks.
   py::function sample_controls_fn;
   py::function dynamics_fn;
@@ -114,6 +124,7 @@ public:
     torch::Tensor controls_t = to_cpu_float(sample_controls_fn());
     int K = static_cast<int>(controls_t.size(0));
     if (K == 0) {
+      progress_counters.count(M, 0); // the planner still counts these expansions
       return std::vector<std::vector<std::shared_ptr<Node>>>(M);
     }
     const float *cp = controls_t.data_ptr<float>();
@@ -136,7 +147,13 @@ public:
     torch::Tensor valid_t = to_cpu_float(validity_fn(final_t));
     torch::Tensor h_t = to_cpu_float(heuristic_fn(final_t));
 
-    return make_successors(nodes, cp, K, next_t, final_t, cost_t, valid_t, h_t);
+    auto results =
+        make_successors(nodes, cp, K, next_t, final_t, cost_t, valid_t, h_t);
+    long long returned = 0;
+    for (const auto &r : results)
+      returned += static_cast<long long>(r.size());
+    progress_counters.count(static_cast<long long>(nodes.size()), returned);
+    return results;
   }
 
   // Single-node successor (delegates to the batched path).

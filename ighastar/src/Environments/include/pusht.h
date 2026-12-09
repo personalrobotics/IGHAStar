@@ -34,9 +34,18 @@ inline size_t calc_hash(float *pose, const float *resolution) {
 }
 
 #include "node.h"
+#include "progress_counters.h"
 #include "trajectory_export.h"
 
 class Environment {
+public:
+  // search(..., progress=fn) reports this under "env" (Environments/README.md).
+  ProgressCounters progress_counters;
+  std::map<std::string, long long> progress() const {
+    return progress_counters.report();
+  }
+
+private:
   int n_succ;
   int n_substeps;
   int n_directions;
@@ -294,6 +303,7 @@ public:
       neighbor->f = neighbor->g + heuristic(neighbor->pose, goal->pose);
       neighbors.push_back(neighbor);
     }
+    progress_counters.count(1, neighbors.size());
     return neighbors;
   }
 

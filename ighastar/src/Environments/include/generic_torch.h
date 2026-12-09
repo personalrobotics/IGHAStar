@@ -23,11 +23,21 @@
 // The packages and the device are passed in config["_generic_torch"] by
 // create_planner; users never set that key themselves.
 #include <generic_common.h>
+#include "progress_counters.h"
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 
 #include <string>
 
 class Environment : public GenericEnvironmentBase {
+public:
+  // search(..., progress=fn) reports this under "env" (Environments/README.md).
+  // Counted in Succ_batched (Succ goes through it).
+  ProgressCounters progress_counters;
+  std::map<std::string, long long> progress() const {
+    return progress_counters.report();
+  }
+
+private:
   using Loader = torch::inductor::AOTIModelPackageLoader;
 
   torch::Device device;
@@ -162,6 +172,7 @@ public:
                               : fixed_controls;
     int K = static_cast<int>(controls_t.size(0));
     if (K == 0) {
+      progress_counters.count(M, 0); // the planner still counts these expansions
       return std::vector<std::vector<std::shared_ptr<Node>>>(M);
     }
     const float *cp = controls_t.data_ptr<float>();
@@ -181,8 +192,13 @@ public:
     torch::Tensor final_t =
         (next_t.dim() == 3) ? next_t.select(1, next_t.size(1) - 1).contiguous()
                             : next_t;
-    return make_successors(nodes, cp, K, next_t, final_t, outs[1], outs[2],
-                           outs[3]);
+    auto results = make_successors(nodes, cp, K, next_t, final_t, outs[1],
+                                   outs[2], outs[3]);
+    long long returned = 0;
+    for (const auto &r : results)
+      returned += static_cast<long long>(r.size());
+    progress_counters.count(static_cast<long long>(nodes.size()), returned);
+    return results;
   }
 
   std::vector<std::shared_ptr<Node>> Succ(std::shared_ptr<Node> node,
