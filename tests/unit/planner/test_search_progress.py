@@ -6,8 +6,10 @@ IGHASTAR_RELEASES_GIL. "pusht" (IGHAStar only) is a long Chipmunk Push-T search.
 reports, and the final report is made on the caller's thread.
 """
 import copy
+import json
 import os
 import pathlib
+import subprocess
 import sys
 import threading
 import time
@@ -59,6 +61,8 @@ def _problem(build, bidirectional, mode=None):
         return create_planner(cfg, bidirectional=bidirectional), args
     cbs = gp.callbacks(goal_test=gp.goal_test_never) if bidirectional else gp.callbacks()
     extra = {"goal_sampling_config": {"space_type": "R_N", "angular_dims": []}} if bidirectional else {}
+    if mode:
+        extra["bidirectional_mode"] = mode
     configs = gp.make_configs(build, cbs, hysteresis=20, **extra)
     goal = gp.GOAL.clone() if bidirectional else torch.zeros(2)
     args = (gp.START.clone(), goal, torch.zeros(1), 2000, 20, True)
@@ -256,3 +260,72 @@ def test_env_counters_count_an_expansion_with_no_controls():
     final = reports[-1]
     assert final["expansions"] >= 1
     assert final["env"] == {"succ_calls": final["expansions"], "successors": 0}
+
+
+# ---------------------------------------------------------------------------
+# GIL and thread matrix, each case in its own process with a timeout: a deadlock fails the test instead of
+# hanging the run. Builds: simple holds the GIL during search, generic_torch releases it. Planners: IGHAStar,
+# BiIGHAStar deterministic and fast. Callbacks: normal, raising during the search, raising at the final report,
+# and releasing the GIL (time.sleep) while the other search thread may report. After each, a plain search on
+# the same planner must work and must not call the old callback.
+# ---------------------------------------------------------------------------
+BEHAVIOURS = ("normal", "raise_during", "raise_final", "release_gil")
+PLANNERS = (("uni", None), ("bi", "deterministic"), ("bi", "fast"))
+MATRIX_TIMEOUT_S = 300
+
+
+def _matrix_worker(build, planner, mode):
+    bidirectional = planner == "bi"
+    plain, args = _problem(build, bidirectional, mode)
+    for behaviour in BEHAVIOURS:
+        calls = []
+
+        def fn(report):
+            calls.append(report["final"])
+            if behaviour == "release_gil":
+                time.sleep(0.0002)
+            if (behaviour == "raise_during" and len(calls) == 3) or (behaviour == "raise_final" and report["final"]):
+                raise RuntimeError("from the progress callback")
+
+        every = 1e6 if behaviour == "raise_final" else 0.0
+        raised = None
+        try:
+            plain.search(*args, progress=fn, progress_every_s=every)
+        except RuntimeError as e:
+            raised = str(e)
+        n_calls = len(calls)
+        ok = bool(plain.search(*args))  # the planner still works, without the old callback
+        print(json.dumps({"behaviour": behaviour, "raised": raised, "calls": n_calls,
+                          "final_seen": bool(calls) and calls[-1], "calls_after": len(calls), "second_ok": ok}),
+              flush=True)
+
+
+@pytest.mark.parametrize("build", ["simple", "generic_torch"])
+@pytest.mark.parametrize("planner,mode", PLANNERS)
+def test_callback_threads_and_gil(build, planner, mode):
+    if build == "simple" and not SIMPLE_MAP.is_file():
+        pytest.skip("simple map is not on this machine")
+    cmd = [sys.executable, str(pathlib.Path(__file__).resolve()), "--matrix", build, planner, str(mode)]
+    try:
+        proc = subprocess.run(cmd, cwd=str(REPO), capture_output=True, text=True, timeout=MATRIX_TIMEOUT_S)
+    except subprocess.TimeoutExpired as e:
+        done = [json.loads(ln)["behaviour"] for ln in (e.stdout or b"").decode().splitlines() if ln.startswith("{")]
+        pytest.fail(f"deadlock or hang after {MATRIX_TIMEOUT_S} s; finished: {done}")
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    results = {r["behaviour"]: r for r in (json.loads(ln) for ln in proc.stdout.splitlines() if ln.startswith("{"))}
+    assert set(results) == set(BEHAVIOURS)
+    for behaviour in ("normal", "release_gil"):
+        r = results[behaviour]
+        assert r["raised"] is None and r["calls"] > 3 and r["final_seen"] is True, r
+    for behaviour in ("raise_during", "raise_final"):
+        r = results[behaviour]
+        assert r["raised"] == "from the progress callback", r
+    assert results["raise_during"]["calls"] == 3
+    assert results["raise_final"]["final_seen"] is True
+    for r in results.values():
+        assert r["second_ok"] and r["calls_after"] == r["calls"], r
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--matrix":
+        _matrix_worker(sys.argv[2], sys.argv[3], None if sys.argv[4] == "None" else sys.argv[4])

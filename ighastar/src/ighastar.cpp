@@ -2173,6 +2173,10 @@ public:
       std::cout << "Initialization time: " << init_time << " microseconds"
                 << std::endl;
     }
+    // Decided before the threads start: the callback can clear itself (it
+    // raised) while they run, but a search thread may already be on its way
+    // to take the GIL, so the joins below must still release it.
+    const bool callback_given = progress_timer.on();
     // Launch parallel search threads with log streams
     std::thread forward_thread(
         &BiIGHAStar::search_worker_guarded, this, forward_search, backward_search,
@@ -2209,7 +2213,7 @@ public:
       // without IGHASTAR_RELEASES_GIL holds it here, so release it while
       // waiting, or the two threads would deadlock.
       std::optional<py::gil_scoped_release> no_gil;
-      if (progress_timer.on() && PyGILState_Check())
+      if (callback_given && PyGILState_Check())
         no_gil.emplace();
       forward_thread.join();
       backward_thread.join();
