@@ -224,6 +224,23 @@ elevation representation only and rejects 4D tensors.
   `progress()` while this environment is expanding, so read only counters that are safe to read concurrently, such
   as the `std::atomic`s in `ProgressCounters`.
 
+**has_adaptive_heuristic** (optional: Adaptive IGHA*)
+  ```cpp
+  bool has_adaptive_heuristic() const;
+  ```
+  An environment with an adaptive heuristic `h_ada` (need not be admissible, for example a learned function)
+  returns true here and sets `f_ada = g + h_ada` on every successor it returns, next to `f = g + h`. A config with
+  an `adaptive: {rho: ...}` section then runs Adaptive IGHA* (`Adaptive_IGHAStar.tex`): the search pops by
+  `f_ada` and bounds by `f`. `rho` is in `[1, inf]` and defaults to `inf`. A config with that section and an
+  environment without this method (or returning false) raises `ValueError`. `BiIGHAStar` does not support it.
+  The `generic` environment returns true when the config has an `adaptive_heuristic_fn` callback
+  (`states[B, n_dims] -> [B]`).
+  `pusht_multi` returns true for `objective: rearrange`, and computes f_ada only when the config has an `adaptive`
+  section (f_ada = f otherwise). Its h_ada is mj_pusht's #26 heuristic
+  (`node_info` `h_ada_weight` 4 · the summed legacy heuristic + `h_ada_approach_weight` 1 · the pusher's approach
+  time). Pair it with `h_admissible: true`, which makes h an admissible, consistent bound for any number of Ts
+  (`h_tee_vel`, the T speed it assumes, defaults to 2 · `max_agent_vel`).
+
 ### **Required Members**
 - `int time_direction;` - Direction of search: `1` for forward, `-1` for backward.
 - `int timesteps;` - Number of intermediate states between nodes.

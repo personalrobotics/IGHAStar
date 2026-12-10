@@ -51,7 +51,7 @@ struct SearchTree {
   };
   int64_t num_nodes = 0;
   int state_dim = n_dims, control_dim = n_cont, timesteps = 0;
-  std::vector<float> poses, g, f, time;
+  std::vector<float> poses, g, f, f_ada, time;
   std::vector<int64_t> parents, hash;
   std::vector<int32_t> levels, time_direction, discover_index, expand_index;
   std::vector<int8_t> status;

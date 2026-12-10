@@ -42,7 +42,10 @@ static float us_since(std::chrono::high_resolution_clock::time_point t0) {
 #include "utils/tree_utils.h"
 #include "utils/tree_utils.cpp"
 #include <chrono>
+#include <cmath>
 #include <iomanip>
+#include <limits>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -51,6 +54,29 @@ static float us_since(std::chrono::high_resolution_clock::time_point t0) {
 #include "utils/hash_map.h"
 
 using namespace std;
+
+// Adaptive IGHA*: an environment with an adaptive heuristic defines has_adaptive_heuristic() (true when it
+// sets f_ada on its successors). Without the method it has none.
+template <class E, class = void> struct has_adaptive_heuristic_method : std::false_type {};
+template <class E>
+struct has_adaptive_heuristic_method<E, std::void_t<decltype(std::declval<const E &>().has_adaptive_heuristic())>>
+    : std::true_type {};
+template <class E> bool env_has_adaptive_heuristic(const E &env) {
+  if constexpr (has_adaptive_heuristic_method<E>::value)
+    return env.has_adaptive_heuristic();
+  return false;
+}
+
+// The best_f stash's order: the lowest f first, or the lowest f_ada first when Adaptive IGHA* pops by f_ada, so a
+// preemptive batch takes the vertices the search is about to pop.
+struct StashCompare {
+  bool by_f_ada = false;
+  bool operator()(const std::shared_ptr<Node> &a, const std::shared_ptr<Node> &b) const { // a min-heap
+    if (by_f_ada && a->f_ada != b->f_ada)
+      return b->f_ada < a->f_ada;
+    return b->f_before(*a);
+  }
+};
 
 class IGHAStar {
 public:
@@ -102,6 +128,64 @@ public:
   std::vector<float> cost_exp_list;
   bool at_least_one_expansion = false;
 
+  // Adaptive IGHA* (Adaptive_IGHAStar.tex), config section adaptive: {rho, rho_first}. Without it AdaQ_v stays
+  // empty and the search is IGHA*. With it, VertexTransfer (in bubbleActive) moves each active Q_v vertex with
+  // f <= rho * fmin into AdaQ_v, and the search pops AdaQ_v by f_ada = g + h_ada. The environment sets f_ada on each
+  // successor (Environments/README.md, Adaptive heuristic). Branch and bound still uses the admissible f.
+  // h_ada = h gives IGHA*'s expansions for any rho.
+  bool adaptive = false;
+  float ada_rho = std::numeric_limits<float>::infinity();
+  // rho_first: rho until the first solution (default rho). It changes only between inner searches, so rho is
+  // constant within each one (case C4 of the tex): the inner search that finds the first solution ends there.
+  float ada_rho_first = ada_rho;
+  float ada_rho_now = ada_rho; // set at the start of each inner search
+  // Strict orders: f_before ties only on one hash, which the tolerance check keeps out of the queues.
+  struct ByFAda {
+    bool operator()(const std::shared_ptr<Node> &a, const std::shared_ptr<Node> &b) const {
+      if (a->f_ada != b->f_ada)
+        return a->f_ada < b->f_ada;
+      return a->f_before(*b);
+    }
+  };
+  struct ByF {
+    bool operator()(const std::shared_ptr<Node> &a, const std::shared_ptr<Node> &b) const {
+      return a->f_before(*b);
+    }
+  };
+  std::set<std::shared_ptr<Node>, ByFAda> AdaQ_v; // active vertices only, popped by f_ada
+  std::set<std::shared_ptr<Node>, ByF> AdaQ_v_f;  // the same vertices by f: AdaQ_v.GetMinF()
+  igha::unordered_set<size_t> AdaQ_v_hash;
+
+  void adaq_insert(const std::shared_ptr<Node> &v) {
+    AdaQ_v.insert(v);
+    AdaQ_v_f.insert(v);
+    AdaQ_v_hash.insert(v->hash);
+  }
+  void adaq_erase(const std::shared_ptr<Node> &v) {
+    AdaQ_v.erase(v);
+    AdaQ_v_f.erase(v);
+    AdaQ_v_hash.erase(v->hash);
+  }
+  void adaq_clear() {
+    AdaQ_v.clear();
+    AdaQ_v_f.clear();
+    AdaQ_v_hash.clear();
+  }
+
+  // The queue the search pops: AdaQ_v under Adaptive IGHA*, else Q_v. Read after bubbleActive(), when not empty.
+  bool open_empty() const { return adaptive ? AdaQ_v.empty() : Q_v.empty(); }
+  std::shared_ptr<Node> open_top() const { return adaptive ? *AdaQ_v.begin() : Q_v.top(); }
+  std::shared_ptr<Node> open_pop() {
+    std::shared_ptr<Node> v = open_top();
+    if (adaptive) {
+      adaq_erase(v);
+    } else {
+      Q_v.pop();
+      Q_v_hash.erase(v->hash);
+    }
+    return v;
+  }
+
   // Preemptive expansion: optionally batch GPU successor calls for several Q_v
   // vertices into a single kernel launch, caching the results until each
   // vertex is popped. Disabled by default.
@@ -116,13 +200,13 @@ public:
   std::deque<std::shared_ptr<Node>> unexpanded_stash;
   long preemptive_expansions = 0;
   // Which stash vertices a preemptive batch takes. Default (fifo): the oldest discovered first. best_f: the lowest
-  // f first, which are the vertices the search is about to pop, and vertices that are not active are dropped
-  // (they cannot be popped until they are re-activated). Set with preemptive_expansion: {policy: best_f}.
+  // f first (f_ada under Adaptive IGHA*), which are the vertices the search is about to pop, and vertices that are
+  // not active are dropped (they cannot be popped until they are re-activated). Set with
+  // preemptive_expansion: {policy: best_f}.
   bool stash_best_first = false;
-  std::priority_queue<std::shared_ptr<Node>, std::vector<std::shared_ptr<Node>>,
-                      NodePtrCompare>
-      stash_pq;
+  std::priority_queue<std::shared_ptr<Node>, std::vector<std::shared_ptr<Node>>, StashCompare> stash_pq;
   long preemptive_hits = 0; // preemptively expanded vertices the search went on to pop
+  long ada_back_transfers = 0; // Adaptive IGHA*: vertices bubbleActive moved from AdaQ_v back to Q_v
   size_t stash_size() const {
     return stash_best_first ? stash_pq.size() : unexpanded_stash.size();
   }
@@ -185,9 +269,7 @@ public:
     }
     preexpanded_nodes.clear();
     unexpanded_stash.clear();
-    stash_pq = std::priority_queue<std::shared_ptr<Node>,
-                                   std::vector<std::shared_ptr<Node>>,
-                                   NodePtrCompare>();
+    stash_pq = decltype(stash_pq)(StashCompare{adaptive});
   }
 
   IGHAStar(const py::dict &config, bool debug_ = false,
@@ -230,6 +312,21 @@ public:
         }
       }
     }
+    auto [ada_config, ada_found] = config_utils::get_config_dict(config, "adaptive");
+    if (ada_found) {
+      adaptive = true;
+      if (!env_has_adaptive_heuristic(*env))
+        throw std::invalid_argument("adaptive: this environment has no adaptive heuristic (it must define "
+                                    "has_adaptive_heuristic() and set f_ada: see Environments/README.md)");
+      if (ada_config.contains("rho"))
+        ada_rho = ada_config["rho"].cast<float>();
+      ada_rho_first = ada_config.contains("rho_first") ? ada_config["rho_first"].cast<float>() : ada_rho;
+      if (!(ada_rho >= 1.f)) // also rejects NaN
+        throw std::invalid_argument("adaptive.rho must be in [1, inf], got " + std::to_string(ada_rho));
+      if (!(ada_rho_first >= 1.f))
+        throw std::invalid_argument("adaptive.rho_first must be in [1, inf], got " + std::to_string(ada_rho_first));
+      stash_pq = decltype(stash_pq)(StashCompare{true});
+    }
     if (preemptive_enabled && max_preemptive > 0) {
       // Clamp the gating threshold into [1, max_preemptive].
       if (min_preemptive < 1) {
@@ -261,6 +358,7 @@ public:
     Q_v_hash.clear();
     inactive_Q_v.clear();
     inactive_Q_v_hash.clear();
+    adaq_clear();
     Seen.clear();
     Seen_hash.clear();
     V.clear();
@@ -298,6 +396,7 @@ public:
     release_preemptive_caches();
     preemptive_expansions = 0;
     preemptive_hits = 0;
+    ada_back_transfers = 0;
     at_least_one_expansion = false;
     pruned.clear();
     pruned_watch.clear();
@@ -311,6 +410,7 @@ public:
     Q_v_hash.clear();
     inactive_Q_v.clear();
     inactive_Q_v_hash.clear();
+    adaq_clear();
     Seen.clear();
     Seen_hash.clear();
     V[level].clear();
@@ -358,6 +458,12 @@ public:
       // Check presence in Q_v via hash
       if (Q_v_hash.count(v_p->hash) && v_p->active == true) {
         v_p->active = false;
+      } else if (AdaQ_v_hash.count(v_p->hash)) {
+        // AdaQ_v holds active vertices only, so its GetMinF() and top stay exact.
+        adaq_erase(v_p);
+        v_p->active = false;
+        inactive_Q_v.insert(v_p);
+        inactive_Q_v_hash.insert(v_p->hash);
       }
     }
     // Update the \hat{g} \hat{v} structures
@@ -374,14 +480,58 @@ public:
   }
 
   // bubble the active nodes to the top of the Q_v while throwing inactive nodes
-  // into inactive_Q_v
+  // into inactive_Q_v. Under Adaptive IGHA* this is also VertexTransfer.
   void bubbleActive() {
-    while (!Q_v.empty() && Q_v.top()->active != true) {
-      std::shared_ptr<Node> v = Q_v.top();
+    auto bubble = [&] {
+      while (!Q_v.empty() && Q_v.top()->active != true) {
+        std::shared_ptr<Node> v = Q_v.top();
+        Q_v.pop();
+        Q_v_hash.erase(v->hash);
+        inactive_Q_v.insert(v);
+        inactive_Q_v_hash.insert(v->hash);
+      }
+    };
+    bubble();
+    if (!adaptive)
+      return;
+    // VertexTransfer: fmin is the lowest f of the active vertices in AdaQ_v and Q_v. The test is <=, not <, so
+    // the vertex at fmin always moves: AdaQ_v is never empty while Q_v has an active vertex, for any rho >= 1.
+    while (!Q_v.empty()) {
+      std::shared_ptr<Node> u = Q_v.top();
+      const float fmin = AdaQ_v_f.empty() ? u->f : std::min((*AdaQ_v_f.begin())->f, u->f);
+      if (!std::isinf(ada_rho_now) && u->f > ada_rho_now * fmin)
+        break;
       Q_v.pop();
-      Q_v_hash.erase(v->hash);
-      inactive_Q_v.insert(v);
-      inactive_Q_v_hash.insert(v->hash);
+      Q_v_hash.erase(u->hash);
+      adaq_insert(u);
+      bubble();
+    }
+    // The top of AdaQ_v, the next vertex to pop (AdaQ_v pops by f_ada, so a lower f can wait behind it):
+    // - f >= Omega: it can not give a better path. inactive_Q_v takes it and combine_Q_v_and_prune prunes it.
+    // - f > rho * fmin: it is outside the window, which happens when fmin dropped after it was transferred (a child
+    //   below fmin, possible with an inconsistent h). It goes back to Q_v, and VertexTransfer returns it once the
+    //   window covers it. The vertex that attains fmin is never moved back. With a consistent h, or rho = inf, this
+    //   never happens.
+    while (!AdaQ_v.empty()) {
+      std::shared_ptr<Node> v = *AdaQ_v.begin();
+      if (v->f >= Omega) {
+        adaq_erase(v);
+        v->active = false;
+        inactive_Q_v.insert(v);
+        inactive_Q_v_hash.insert(v->hash);
+        continue;
+      }
+      if (!std::isinf(ada_rho_now)) {
+        const float fmin = Q_v.empty() ? (*AdaQ_v_f.begin())->f : std::min((*AdaQ_v_f.begin())->f, Q_v.top()->f);
+        if (v->f > ada_rho_now * fmin) {
+          adaq_erase(v);
+          Q_v.push(v);
+          Q_v_hash.insert(v->hash);
+          ada_back_transfers++;
+          continue;
+        }
+      }
+      break;
     }
   }
 
@@ -407,12 +557,12 @@ public:
     }
     next_level = level + 1;
     if (run) {
-      if (Q_v.top()->level == level) {
+      if (open_top()->level == level) {
         run = true;
       } else {
         hysteresis++;
         if (hysteresis > hysteresis_threshold) {
-          next_level = Q_v.top()->level;
+          next_level = open_top()->level;
           hysteresis = 0;
           run = false;
         }
@@ -462,6 +612,16 @@ public:
     // combine Q_v and inactive_Q_v
     igha::unordered_set<std::shared_ptr<Node>> new_inactive_Q_v;
     igha::unordered_set<size_t> new_inactive_Q_v_hash;
+    for (const std::shared_ptr<Node> &node : AdaQ_v) {
+      node->active = false;
+      if (node->f < Omega) {
+        new_inactive_Q_v.insert(node);
+        new_inactive_Q_v_hash.insert(node->hash);
+      } else {
+        prune(node);
+      }
+    }
+    adaq_clear();
     // this step "empties" the Q_v, so everything is now only in the inactive
     // set.
     while (!Q_v.empty()) {
@@ -622,7 +782,8 @@ public:
       // small value (1e-5), but it is not recommended.
       bool tolerance_check = Q_v_hash.count(neighbor->hash) == 0 &&
                              Seen_hash.count(neighbor->hash) == 0 &&
-                             inactive_Q_v_hash.count(neighbor->hash) == 0;
+                             inactive_Q_v_hash.count(neighbor->hash) == 0 &&
+                             (!adaptive || AdaQ_v_hash.count(neighbor->hash) == 0);
       // Adding E-graph extension:
       // check if the neighbor has an expand_idx > -1 -- if so, it has already been expanded and we don't need to expand it again
       // we can add it to the Seen set and just do a goal test right here, emit path if it satisfies goal, and update Omega
@@ -802,6 +963,7 @@ public:
     goal_node_saved = goal_node;
     tree_utils::select_trajectories(trajectory_library, env, start, goal);
     start_node->f = env->heuristic(start_node->pose, goal_node->pose);
+    start_node->f_ada = start_node->f; // the start is alone in AdaQ_v: its f_ada orders nothing
 
     initialize(start_node);
     setup_time += us_since(setup_t0);
@@ -810,15 +972,16 @@ public:
     bool goal_reached = false;
 
     while (expansion_counter < expansion_limit &&
-           (!Q_v.empty() or !inactive_Q_v.empty())) {
+           (!Q_v.empty() or !inactive_Q_v.empty())) { // AdaQ_v is empty here: combine_Q_v_and_prune drains it
       int inactive_insertions = 0;
       at_least_one_expansion = false;
+      ada_rho_now = SUCCESS ? ada_rho : ada_rho_first;
       while (expansion_counter < expansion_limit) {
         // inner time measurement:
         start_time = std::chrono::high_resolution_clock::now();
-        bubbleActive();
+        bubbleActive(); // and VertexTransfer under Adaptive IGHA*
         bool run =
-            !Q_v.empty() && Q_v.top()->active == true && Q_v.top()->f < Omega;
+            !open_empty() && open_top()->active == true && open_top()->f < Omega;
         bool shift_run = shift(run); // update next candidate resolution and
                                      // whether we should continue running
         // Stop before the pop. shift can refuse the vertex that would change
@@ -828,9 +991,7 @@ public:
         }
 
         expanding_level = level;
-        std::shared_ptr<Node> v = Q_v.top();
-        Q_v.pop();
-        Q_v_hash.erase(v->hash);
+        std::shared_ptr<Node> v = open_pop();
         Seen.insert(v);
         Seen_hash.insert(v->hash);
 
@@ -853,6 +1014,14 @@ public:
           best_path_list.push_back(best_path);
           goal_reached =
               false; // set flag to false to continue searching for better paths
+          // Adaptive IGHA* keeps popping AdaQ_v while it holds a vertex with f < the new Omega. When it holds
+          // none, Q_v holds none either (fmin is in AdaQ_v), and the break matches IGHA*. When rho is about to
+          // change (the first solution, rho_first != rho), the inner search ends here instead.
+          if (adaptive && ada_rho_now == ada_rho) {
+            bubbleActive();
+            if (!AdaQ_v.empty())
+              continue;
+          }
           break;
         }
         // profiling:
@@ -944,6 +1113,13 @@ public:
                   << std::endl;
       }
     }
+    // The expansion limit can stop an inner loop with vertices in AdaQ_v. The post-search pass, the tree export
+    // and get_profiler_info read Q_v: give them back.
+    for (const std::shared_ptr<Node> &v : AdaQ_v) {
+      Q_v.push(v);
+      Q_v_hash.insert(v->hash);
+    }
+    adaq_clear();
   }
 
   // One progress report. The dict is a copy: the callback cannot change the
@@ -961,6 +1137,7 @@ public:
                                           ? py::cast(first_solution_expansion)
                                           : py::none();
       d["Q_v"] = Q_v.size();
+      d["AdaQ_v"] = AdaQ_v.size();
       d["inactive_Q_v"] = inactive_Q_v.size();
       d["Seen"] = Seen.size();
       progress::add_env(d, "env", env);
@@ -1175,6 +1352,7 @@ public:
   // Number of vertices expanded preemptively (cached) during the last search.
   long get_preemptive_expansions() { return preemptive_expansions; }
   long get_preemptive_hits() { return preemptive_hits; }
+  long get_adaptive_back_transfers() { return ada_back_transfers; }
   std::vector<int> get_level_history() { return level_list; }
   int get_first_goal_level() const { return first_goal_level; }
 
@@ -1383,6 +1561,8 @@ public:
         deterministic = mode == "deterministic";
       }
     }
+    if (config_utils::get_config_dict(config, "adaptive").second)
+      throw std::invalid_argument("adaptive: Adaptive IGHA* is implemented for IGHAStar, not BiIGHAStar");
     forward_search = new IGHAStar(config, debug_, 1);
     backward_search = new IGHAStar(config, debug_, -1);
   }
@@ -2484,6 +2664,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_preemptive_expansions",
            &IGHAStar::get_preemptive_expansions)
       .def("get_preemptive_hits", &IGHAStar::get_preemptive_hits)
+      .def("get_adaptive_back_transfers", &IGHAStar::get_adaptive_back_transfers)
       .def("get_level_history", &IGHAStar::get_level_history)
       .def("get_first_goal_level", &IGHAStar::get_first_goal_level)
       .def("get_search_tree", &IGHAStar::get_search_tree)

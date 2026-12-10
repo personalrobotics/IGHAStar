@@ -69,6 +69,7 @@ struct NodeT : NodeCleared<NFlags> {
   float *intermediate_times; // one clock value per intermediate pose
   NodeCost g;
   float f;
+  float f_ada = 0.f; // g + h_ada: Adaptive IGHA*'s AdaQ_v key, set by an environment with an adaptive heuristic
   float time; // arrival clock. g is the cost and may differ.
   bool active;
   int rank, level;

@@ -232,7 +232,8 @@ public:
   make_successors(const std::vector<std::shared_ptr<Node>> &nodes,
                   const float *cp, int K, const torch::Tensor &next_t,
                   const torch::Tensor &final_t, const torch::Tensor &cost_t,
-                  const torch::Tensor &valid_t, const torch::Tensor &h_t) {
+                  const torch::Tensor &valid_t, const torch::Tensor &h_t,
+                  const torch::Tensor &h_ada_t = torch::Tensor()) {
     int M = static_cast<int>(nodes.size());
     const int B = M * K;
     std::vector<std::vector<std::shared_ptr<Node>>> results(M);
@@ -277,6 +278,10 @@ public:
     const float *costp = cost_t.data_ptr<float>();
     const float *validp = valid_t.data_ptr<float>();
     const float *hp = h_t.data_ptr<float>();
+    if (h_ada_t.defined() && (h_ada_t.numel() < B || !h_ada_t.is_contiguous()))
+      throw std::runtime_error("generic: adaptive_heuristic must be contiguous with at least B=" +
+                               std::to_string(B) + " elements");
+    const float *hap = h_ada_t.defined() ? h_ada_t.data_ptr<float>() : nullptr;
 
     float new_pose[n_dims];
     for (int i = 0; i < M; i++) {
@@ -312,6 +317,8 @@ public:
             local_controllability_radius, time_direction, controls_seq);
         delete[] controls_seq;
         neighbor->f = neighbor->g + hp[row];
+        if (hap)
+          neighbor->f_ada = neighbor->g + hap[row];
         results[i].push_back(neighbor);
       }
     }
