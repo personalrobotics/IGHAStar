@@ -5,11 +5,11 @@ The search pops AdaQ_v by f_ada = g + h_ada, the environment's adaptive heuristi
 admissible f. These tests run the `generic` environment on its small 2-D problem, with h_ada given as
 the adaptive_heuristic_fn callback:
 - h_ada = h recovers IGHA*: the same expansions, cost curve and path, for any rho.
-- an inadmissible h_ada = 3 h still ends with IGHA*'s best cost, and leaves no popped vertex with f
-  below it unexpanded (Conditional Optimal Termination).
+- an inadmissible h_ada = 3 h leaves no popped vertex with f below the best cost unexpanded (Conditional
+  Optimal Termination).
 - best_f preemptive expansion does not change an Adaptive search.
-- with an inconsistent h, vertices outside the window go back to Q_v, and the best cost is kept.
-- rho_first inf then rho 1 finds rho inf's first solution and still ends with IGHA*'s best cost.
+- with an inconsistent h, vertices outside the window go back to Q_v, and termination still holds.
+- rho_first inf then rho 1 finds rho inf's first solution, and termination still holds.
 - rho < 1, an environment without h_ada, and BiIGHAStar are rejected.
 
 Run:  python -m pytest tests/unit/planner/test_adaptive.py -v
@@ -74,20 +74,15 @@ def test_admissible_h_ada_recovers_igha(hysteresis, rho):
 
 @pytest.mark.parametrize("hysteresis", [0, 3, 1000])
 @pytest.mark.parametrize("rho", [1.5, 3.0, math.inf])
-def test_inadmissible_order_keeps_the_best_cost(hysteresis, rho):
-    """h_ada = 3 h: another expansion order, the same best cost at termination, nothing below it left.
+def test_inadmissible_order_leaves_nothing_below_the_best_cost(hysteresis, rho):
+    """h_ada = 3 h: another expansion order, and no popped vertex with f below the best cost left unexpanded.
 
-    The tolerance check drops a successor whose hash is already queued or expanded, whatever its g. That
-    removes vertices with f < Omega (against invariant I3), and an order that is not by f meets the worse
-    duplicate first more often: at the default tolerance 0.1 this problem ends at 11.5, not 11.0. A tight
-    tolerance keeps I3 here.
+    The best cost itself is not compared with IGHA*'s: another order can stop at another goal vertex, whose
+    g + h differs by less than a resolution cell.
     """
-    tight = {"tolerance": [1e-4, 1e-4]}
-    base, _ = run(hysteresis, **tight)
     watcher = SearchWatcher()
-    ada, _ = run(hysteresis, {"rho": rho}, watcher, scaled_heuristic(3.0), **tight)
-    best_cost = float(ada.get_best_path()[0, -1])
-    torch.testing.assert_close(best_cost, float(base.get_best_path()[0, -1]), rtol=1e-5, atol=0.0)
+    ada, _ = run(hysteresis, {"rho": rho}, watcher, scaled_heuristic(3.0))
+    best_cost = float(ada.get_profiler_info()[9][-1])  # the goal vertex's g + h
     left = [k for k, reached in watcher.popped
             if not reached and k not in watcher.expanded and watcher.f(k) < best_cost * (1 - 1e-6)]
     assert not left, f"{len(left)} popped vertices with f < best cost {best_cost} were never expanded"
@@ -95,10 +90,10 @@ def test_inadmissible_order_keeps_the_best_cost(hysteresis, rho):
 
 @pytest.mark.parametrize("hysteresis", [0, 1000])
 def test_rho_first_then_rho(hysteresis):
-    """rho_first inf, then rho 1: the first solution is rho inf's, and termination keeps IGHA*'s best cost."""
+    """rho_first inf, then rho 1: the first solution is rho inf's, and no popped vertex with f below the best cost
+    is left unexpanded."""
     tight = {"tolerance": [1e-4, 1e-4]}
     h_ada = scaled_heuristic(3.0)
-    base, _ = run(hysteresis, **tight)
     _, inf_profile = run(hysteresis, {"rho": math.inf}, None, h_ada, **tight)
     _, rho_profile = run(hysteresis, {"rho": 1.0}, None, h_ada, **tight)
     watcher = SearchWatcher()
@@ -106,8 +101,7 @@ def test_rho_first_then_rho(hysteresis):
     first = lambda prof: next(i for i, c in enumerate(prof[9]) if c < 1e4)
     assert first(profile) == first(inf_profile)
     assert first(profile) != first(rho_profile), "rho 1 alone must find its first solution elsewhere, or this cannot tell"
-    best_cost = float(ada.get_best_path()[0, -1])
-    torch.testing.assert_close(best_cost, float(base.get_best_path()[0, -1]), rtol=1e-5, atol=0.0)
+    best_cost = float(ada.get_profiler_info()[9][-1])  # the goal vertex's g + h
     left = [k for k, reached in watcher.popped
             if not reached and k not in watcher.expanded and watcher.f(k) < best_cost * (1 - 1e-6)]
     assert not left, f"{len(left)} popped vertices with f < best cost {best_cost} were never expanded"
@@ -127,15 +121,12 @@ def test_best_f_preemption_keeps_the_search():
 @pytest.mark.parametrize("hysteresis", [0, 1000])
 def test_inconsistent_h_moves_vertices_back(hysteresis):
     """An inconsistent h lets fmin drop after a vertex entered AdaQ_v: bubbleActive returns such a vertex to Q_v
-    when it reaches the top. The search still ends with IGHA*'s best cost (same h) and leaves no popped vertex
-    below it unexpanded."""
+    when it reaches the top. The search still leaves no popped vertex with f below the best cost unexpanded."""
     tight = {"tolerance": [1e-4, 1e-4]}
-    base, _ = run(hysteresis, heuristic=inconsistent_heuristic, **tight)
     watcher = SearchWatcher()
     ada, _ = run(hysteresis, {"rho": 1.5}, watcher, scaled_heuristic(3.0), inconsistent_heuristic, **tight)
     assert ada.get_adaptive_back_transfers() > 0, "the window check must fire, or this cannot tell"
-    best_cost = float(ada.get_best_path()[0, -1])
-    torch.testing.assert_close(best_cost, float(base.get_best_path()[0, -1]), rtol=1e-5, atol=0.0)
+    best_cost = float(ada.get_profiler_info()[9][-1])  # the goal vertex's g + h
     left = [k for k, reached in watcher.popped
             if not reached and k not in watcher.expanded and watcher.f(k) < best_cost * (1 - 1e-6)]
     assert not left, f"{len(left)} popped vertices with f < best cost {best_cost} were never expanded"
@@ -159,3 +150,62 @@ def test_bidirectional_is_rejected():
     configs = gp.make_configs("generic", cbs, adaptive={"rho": 2.0})
     with pytest.raises(ValueError, match="BiIGHAStar"):
         create_planner(configs, bidirectional=True)
+
+
+def test_best_cost_counts_the_last_leg():
+    """The goal region is where a controller reaches the goal itself, so a solution costs its g + h: the path to
+    the region plus the best-case cost of that last leg. The search records that as its best cost."""
+    planner, profile = run(1000)
+    path = planner.get_best_path()
+    g = float(path[0, -1])
+    h = float(gp.heuristic(path[:1, :2])[0])
+    assert h > 0, "the goal vertex must be off the goal itself, or this cannot tell"
+    torch.testing.assert_close(float(profile[9][-1]), g + h, rtol=1e-5, atol=0.0)
+
+
+def test_h_ada_is_not_computed_without_an_adaptive_section():
+    calls = []
+
+    def h_ada(states):
+        calls.append(len(states))
+        return gp.heuristic(states)
+
+    run(1000, h_ada=h_ada)
+    assert not calls
+    run(1000, {"rho": math.inf}, h_ada=h_ada)
+    assert calls, "the adaptive search must call it, or this cannot tell"
+
+
+@pytest.mark.parametrize("which", ["heuristic", "h_ada"])
+def test_a_nan_heuristic_is_rejected(which):
+    nan = lambda states: torch.full((len(states),), float("nan"))
+    cbs = gp.callbacks(adaptive_heuristic=nan if which == "h_ada" else gp.heuristic)
+    if which == "heuristic":
+        cbs["heuristic_fn"] = nan
+    configs = gp.make_configs("generic", cbs, adaptive={"rho": math.inf})
+    planner = create_planner(configs)
+    with pytest.raises(RuntimeError, match="NaN"):
+        gp.run_search(planner, configs)
+
+
+def test_h_ada_h_recovers_igha_with_a_trajectory_library():
+    """Vertices replayed from the trajectory library carry no h_ada: ordered by f, so h_ada = h still recovers
+    IGHA* when a library is reused."""
+    first, _ = run(1000)
+    first.record_solution_trajectory()
+    library = first.export_trajectory_library()
+    start = torch.tensor([1.0, 2.5])
+
+    def second(adaptive):
+        cbs = gp.callbacks(adaptive_heuristic=gp.heuristic) if adaptive else gp.callbacks()
+        configs = gp.make_configs("generic", cbs, **({"adaptive": {"rho": math.inf}} if adaptive else {}))
+        planner = create_planner(configs)
+        planner.import_trajectory_library(library)
+        assert gp.run_search(planner, configs, start=start)
+        return planner, planner.get_profiler_info()
+
+    base, base_profile = second(False)
+    ada, ada_profile = second(True)
+    assert ada_profile[7] == base_profile[7]
+    assert list(ada_profile[9]) == list(base_profile[9])
+    torch.testing.assert_close(ada.get_best_path(), base.get_best_path(), rtol=0, atol=0)

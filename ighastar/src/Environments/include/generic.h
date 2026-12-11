@@ -44,7 +44,9 @@ public:
     validity_fn = config["validity_fn"].cast<py::function>();
     heuristic_fn = config["heuristic_fn"].cast<py::function>();
     goal_test_fn = config["goal_test_fn"].cast<py::function>();
-    if (config.contains("adaptive_heuristic_fn") && !config["adaptive_heuristic_fn"].is_none())
+    // Only under Adaptive IGHA* (an adaptive section): otherwise h_ada would be computed and never used.
+    if (config.contains("adaptive_heuristic_fn") && !config["adaptive_heuristic_fn"].is_none() &&
+        config_utils::get_config_dict(config, "adaptive").second)
       adaptive_heuristic_fn = config["adaptive_heuristic_fn"].cast<py::function>();
     if (config.contains("sample_goals_fn") &&
         !config["sample_goals_fn"].is_none()) {
@@ -54,7 +56,7 @@ public:
 
   virtual ~Environment() {}
 
-  bool has_adaptive_heuristic() const { return static_cast<bool>(adaptive_heuristic_fn); } // null unless given
+  bool has_adaptive_heuristic() const { return static_cast<bool>(adaptive_heuristic_fn); } // null unless given and adaptive
 
   // Convert a Python-returned object to a contiguous CPU float32 tensor.
   static torch::Tensor to_cpu_float(py::handle obj) {
@@ -71,7 +73,10 @@ public:
     auto state_t = torch::empty({1, n_dims}, torch::kFloat32);
     memcpy(state_t.data_ptr<float>(), pose, n_dims * sizeof(float));
     torch::Tensor h = to_cpu_float(heuristic_fn(state_t));
-    return h.data_ptr<float>()[0];
+    const float value = h.data_ptr<float>()[0];
+    if (std::isnan(value))
+      throw std::runtime_error("generic: heuristic returned NaN");
+    return value;
   }
 
   // Goal test for a single popped node.

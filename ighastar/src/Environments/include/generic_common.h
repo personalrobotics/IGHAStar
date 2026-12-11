@@ -302,6 +302,9 @@ public:
         if (!in_bounds) {
           continue;
         }
+        // A NaN key breaks the queues' std::set ordering, which can then lose vertices.
+        if (std::isnan(hp[row]) || (hap && std::isnan(hap[row])))
+          throw std::runtime_error("generic: heuristic/adaptive_heuristic returned NaN for a valid state");
         // Pointer to this row's rollout (rollout_T * n_dims floats); for the
         // 2D case this is just the single final state.
         const float *roll =

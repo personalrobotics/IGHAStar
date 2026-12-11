@@ -795,7 +795,7 @@ public:
         Seen_hash.insert(neighbor->hash);
         if (goal_node_saved &&
             env->reached_goal_region(neighbor, goal_node_saved) &&
-            neighbor->g < Omega) {
+            neighbor->f < Omega) {
           if (first_goal_level < 0)
             first_goal_level = expanding_level;
           if (first_solution_expansion < 0)
@@ -803,10 +803,10 @@ public:
           SUCCESS = true;
           if (debug) {
             std::cout << "expansions: " << expansion_counter
-                      << " cost: " << neighbor->g << std::endl;
+                      << " cost: " << neighbor->f << std::endl;
           }
           best_path = reconstruct_path(neighbor, neighbor);
-          Omega = neighbor->g;
+          Omega = neighbor->f; // g + h: from the goal region a controller reaches the goal itself, h its best-case cost
           best_path_list.push_back(best_path);
         }
       }
@@ -1007,10 +1007,10 @@ public:
           SUCCESS = true;
           if (debug) {
             std::cout << "expansions: " << expansion_counter
-                      << " cost: " << v->g << std::endl;
+                      << " cost: " << v->f << std::endl;
           }
           best_path = reconstruct_path(start_node, v);
-          Omega = v->g;
+          Omega = v->f; // g + h: from the goal region a controller reaches the goal itself, h its best-case cost
           best_path_list.push_back(best_path);
           goal_reached =
               false; // set flag to false to continue searching for better paths
@@ -1260,10 +1260,10 @@ public:
         SUCCESS = true;
         if (debug) {
           std::cout << "(post search) expansions: " << expansion_counter
-                    << " cost: " << v->g << std::endl;
+                    << " cost: " << v->f << std::endl;
         }
         best_path = reconstruct_path(start_node_saved, v);
-        Omega = v->g;
+        Omega = v->f; // g + h: from the goal region a controller reaches the goal itself, h its best-case cost
         best_path_list.push_back(best_path);
         goal_reached =
             false; // set flag to false to continue searching for better paths

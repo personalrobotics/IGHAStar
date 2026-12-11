@@ -285,6 +285,8 @@ std::shared_ptr<Node> rebuild_vertex(const float *pose, float g, float f,
       /*time_direction_=*/1, controls, times, time_in, time_is_set);
   node->time_direction = time_direction;
   node->f = f;
+  // The library keeps no h_ada, so Adaptive IGHA* orders a replayed vertex by f, as IGHA* would.
+  node->f_ada = f;
 #ifdef IGHASTAR_RESTORE_NODE
   IGHASTAR_RESTORE_NODE(env, *node);
 #endif
