@@ -78,6 +78,7 @@ std::shared_ptr<SearchTree> export_search_tree(
   tree->poses.resize(N * n_dims);
   tree->g.resize(N);
   tree->f.resize(N);
+  tree->f_ada.resize(N);
   tree->time.resize(N);
   tree->hash.resize(N);
   tree->parents.resize(N);
@@ -96,6 +97,7 @@ std::shared_ptr<SearchTree> export_search_tree(
     std::copy(node.pose, node.pose + n_dims, tree->poses.begin() + i * n_dims);
     tree->g[i] = node.g;
     tree->f[i] = node.f;
+    tree->f_ada[i] = node.f_ada;
     tree->time[i] = node.time;
     static_assert(sizeof(node.hash) == sizeof(tree->hash[i]), "hash is 8 bytes");
     std::memcpy(&tree->hash[i], &node.hash, sizeof(tree->hash[i]));
@@ -283,6 +285,8 @@ std::shared_ptr<Node> rebuild_vertex(const float *pose, float g, float f,
       /*time_direction_=*/1, controls, times, time_in, time_is_set);
   node->time_direction = time_direction;
   node->f = f;
+  // The library keeps no h_ada, so Adaptive IGHA* orders a replayed vertex by f, as IGHA* would.
+  node->f_ada = f;
 #ifdef IGHASTAR_RESTORE_NODE
   IGHASTAR_RESTORE_NODE(env, *node);
 #endif
@@ -1025,6 +1029,9 @@ void bind_search_tree(py::module_ &m) {
       })
       .def_property_readonly("f", [to_tensor](const SearchTree &t) {
         return to_tensor(t.f, {t.num_nodes}, torch::kFloat32);
+      })
+      .def_property_readonly("f_ada", [to_tensor](const SearchTree &t) { // Adaptive IGHA*'s g + h_ada
+        return to_tensor(t.f_ada, {t.num_nodes}, torch::kFloat32);
       })
       .def_property_readonly("time", [to_tensor](const SearchTree &t) {
         return to_tensor(t.time, {t.num_nodes}, torch::kFloat32);

@@ -101,6 +101,8 @@ elevation representation only and rejects 4D tensors.
   bool reached_goal_region(std::shared_ptr<Node> v, std::shared_ptr<Node> goal);
   ```
   Returns true if node `v` is within the goal region of `goal`.
+  The goal region is where an inference-time controller (e.g. MPC) is known to drive the system to `goal`
+  itself. So the search records a solution's cost as its f = g + h, with h the best-case cost of that last leg.
 
 **heuristic**
   ```cpp
@@ -223,6 +225,24 @@ elevation representation only and rejects 4D tensors.
   return other counters instead or as well. In a `BiIGHAStar` `fast` search the other direction's report can call
   `progress()` while this environment is expanding, so read only counters that are safe to read concurrently, such
   as the `std::atomic`s in `ProgressCounters`.
+
+**has_adaptive_heuristic** (optional: Adaptive IGHA*)
+  ```cpp
+  bool has_adaptive_heuristic() const;
+  ```
+  An environment with an adaptive heuristic `h_ada` (need not be admissible, for example a learned function)
+  returns true here and sets `f_ada = g + h_ada` on every successor it returns, next to `f = g + h`. A config with
+  an `adaptive: {rho: ...}` section then runs Adaptive IGHA* (`Adaptive_IGHAStar.tex`): the search pops by
+  `f_ada` and bounds by `f`. `rho` is in `[1, inf]` and defaults to `inf`. A config with that section and an
+  environment without this method (or returning false) raises `ValueError`. `BiIGHAStar` does not support it.
+  The `generic` environment returns true when the config has an `adaptive_heuristic_fn` callback
+  (`states[B, n_dims] -> [B]`) and an `adaptive` section. It calls the callback only then. A NaN from
+  `heuristic_fn` or `adaptive_heuristic_fn` raises `RuntimeError`.
+  `pusht_multi` returns true for `objective: rearrange`, and computes f_ada only when the config has an `adaptive`
+  section (f_ada = f otherwise). Its h_ada is mj_pusht's #26 heuristic
+  (`node_info` `h_ada_weight` 4 · the summed legacy heuristic + `h_ada_approach_weight` 1 · the pusher's approach
+  time). Pair it with `h_admissible: true`, which makes h an admissible, consistent bound for any number of Ts
+  (`h_tee_vel`, the T speed it assumes, defaults to 2 · `max_agent_vel`).
 
 ### **Required Members**
 - `int time_direction;` - Direction of search: `1` for forward, `-1` for backward.
@@ -371,7 +391,7 @@ Report keys:
 | `elapsed_s` | seconds since `search` started |
 | `expansions` | expansions so far (`BiIGHAStar`: both directions) |
 | `switches` | level switches so far |
-| `best_cost` | cost of the best solution, `None` before the first one. It never increases. |
+| `best_cost` | cost of the best solution (g + h at the goal region: see `reached_goal_region`), `None` before the first one. It never increases. |
 | `solutions` | number of solutions found (`len(get_path_list())` at the end) |
 | `first_solution_expansion` | expansion count when the first solution was found, or `None` |
 | `level`, `Q_v`, `inactive_Q_v`, `Seen` | `IGHAStar`: the current level and queue sizes |

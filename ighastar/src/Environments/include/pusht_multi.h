@@ -136,6 +136,14 @@ private:
   // in the constructor.
   float start_overlap_px;
   bool rearrange;     // pose goal per tee. Clear uses the exit box.
+  // Rearrange heuristics (node_info). h_admissible: the search's h is h_bound, an admissible and consistent bound
+  // for any number of pushers and Ts; off, h_rearrange as before. h_tee_vel: the T speed h_bound assumes. The
+  // adaptive heuristic for Adaptive IGHA* (f_ada) is mj_pusht's (#26): h_ada_weight * h_rearrange_sum +
+  // h_ada_approach_weight * approach_time.
+  bool h_admissible = false;
+  bool want_f_ada = false; // the config runs Adaptive IGHA* (an adaptive section): only then is f_ada computed
+  float h_tee_vel = 0.f;
+  float h_ada_weight = 4.f, h_ada_approach_weight = 1.f;
   bool close_right;   // fourth wall. Rearrange closes it. Clear leaves it open.
   // Two-agent constraints. Agent 0 keeps y >= agent_y_split (top half, y is up)
   // and agent 1 keeps y <= agent_y_split. Centers stay min_agent_sep apart.
@@ -166,6 +174,7 @@ public:
     auto node_info = info["node_info"].cast<py::dict>();
 
     division_factor = info["division_factor"].cast<float>();
+    const bool adaptive_config = config.contains("adaptive") || info.contains("adaptive");
     n_substeps = node_info.contains("n_substeps")
                      ? node_info["n_substeps"].cast<int>()
                      : pusht_multi_physics::kDefaultSubsteps;
@@ -198,6 +207,7 @@ public:
     if (node_info.contains("objective")) {
       rearrange = node_info["objective"].cast<std::string>() == "rearrange";
     }
+    want_f_ada = rearrange && adaptive_config;
     // Clear leaves the right wall open. Rearrange closes the box.
     close_right = rearrange;
     if (node_info.contains("open_right")) {
@@ -305,6 +315,20 @@ public:
       throw std::invalid_argument("pusht_multi start_overlap_px must be non-negative");
     // One agent moves per successor. The others are commanded to hold.
     n_succ = kNumAgents * (n_directions * int(action_radii.size()) + 1);
+    // On 1,000 phys10k trees (918M edges), a T moved up to 92 px in one 0.33 s edge (279 px/s), faster than the
+    // pusher. At 2 * max_agent_vel h_bound overestimated no best-path vertex and had no inconsistent edge
+    // (Control_based_planning_benchmarks, scripts/utils/admissibility_check.py). At max_agent_vel it overestimated on 5 of the 1,000 trees.
+    h_admissible = node_info.contains("h_admissible") && node_info["h_admissible"].cast<bool>();
+    h_tee_vel = node_info.contains("h_tee_vel") ? node_info["h_tee_vel"].cast<float>() : 2.f * max_agent_vel;
+    if (node_info.contains("h_ada_weight"))
+      h_ada_weight = node_info["h_ada_weight"].cast<float>();
+    if (node_info.contains("h_ada_approach_weight"))
+      h_ada_approach_weight = node_info["h_ada_approach_weight"].cast<float>();
+    if (!(h_tee_vel > 0.f) || !std::isfinite(h_tee_vel))
+      throw std::invalid_argument("pusht_multi h_tee_vel must be a positive finite number");
+    if (!(h_ada_weight > 0.f) || !std::isfinite(h_ada_weight) || !(h_ada_approach_weight >= 0.f) ||
+        !std::isfinite(h_ada_approach_weight))
+      throw std::invalid_argument("pusht_multi h_ada_weight must be > 0 and h_ada_approach_weight >= 0, both finite");
   }
 
   // Row is [n, then n segments of x1, y1, x2, y2]. n above kMaxWalls throws.
@@ -601,6 +625,8 @@ public:
   // tree labeler's bound (pusht_goal::rearrange_bound, to the cell centre): approach time plus the larger of
   // translation and rotation time. Other layouts (several pushers or T): the indexed sum below.
   float h_rearrange(const float *pose, const float *goal) const {
+    if (h_admissible)
+      return h_bound(pose, goal);
     if constexpr (kNumAgents == 1 && kNumTees == 1)
       return pusht_goal::rearrange_bound(pose, goal, epsilon, max_agent_vel, false);
     else
@@ -617,6 +643,86 @@ public:
     }
     return max_agent_vel > 0.f ? dist / max_agent_vel : 0.f;
   }
+
+  // mj_pusht planar::approach_time (#26) with every pusher as a source: the shortest time for a pusher, at
+  // max_agent_vel, to touch a T not at its goal (done[i] false), possibly through a chain of Ts. Gaps are lower
+  // bounds on surface distance from enclosing disks (the pusher's radius; for a T a disk of pusht_goal::kDiskR
+  // centred pusht_goal::kDiskY along its stem). A T already moving is reached at time 0. 0 when every T is done.
+  float approach_time(const float *pose, const bool *done) const {
+    constexpr int n = kNumAgents + kNumTees;
+    float cx[n], cy[n], r[n], t[n];
+    for (int i = 0; i < kNumAgents; i++) {
+      const int p = pusht_multi_physics::agent_pose(i);
+      cx[i] = pose[p];
+      cy[i] = pose[p + 1];
+      r[i] = float(pusht_multi_physics::kAgentRadius);
+      t[i] = 0.f;
+    }
+    for (int i = 0; i < kNumTees; i++) {
+      const int b = pusht_multi_physics::tee_pose(i), v = pusht_multi_physics::tee_vel(i), k = kNumAgents + i;
+      cx[k] = pose[b] - std::sin(pose[b + 2]) * pusht_goal::kDiskY;
+      cy[k] = pose[b + 1] + std::cos(pose[b + 2]) * pusht_goal::kDiskY;
+      r[k] = pusht_goal::kDiskR;
+      const bool moving = std::fabs(pose[v]) > pusht_goal::kMovingV ||
+                          std::fabs(pose[v + 1]) > pusht_goal::kMovingV ||
+                          std::fabs(pose[v + 2]) > pusht_goal::kMovingW;
+      t[k] = moving ? 0.f : INFINITY;
+    }
+    const float s = max_agent_vel > 0.f ? max_agent_vel : INFINITY;
+    for (int round = 0; round < n - 1; round++) // Bellman-Ford over the bodies
+      for (int i = 0; i < n; i++) {
+        if (!std::isfinite(t[i]))
+          continue;
+        for (int j = kNumAgents; j < n; j++) {
+          const float gap = std::max(0.f, std::hypot(cx[i] - cx[j], cy[i] - cy[j]) - r[i] - r[j]);
+          t[j] = std::min(t[j], t[i] + gap / s);
+        }
+      }
+    float best = INFINITY;
+    bool any = false;
+    for (int i = 0; i < kNumTees; i++)
+      if (!done[i]) {
+        best = std::min(best, t[kNumAgents + i]);
+        any = true;
+      }
+    return any && std::isfinite(best) ? best : 0.f;
+  }
+
+  // Admissible bound (h_admissible): approach_time plus the largest remaining move over the Ts not at their
+  // goal. No T moves before a pusher reaches it, and each T then needs its own move. A T's move is the larger of
+  // its distance to the goal box over h_tee_vel and its yaw error beyond the goal box at max_agent_vel / 40 rad/s
+  // (translation and rotation happen at once). One pusher, one T and h_tee_vel = max_agent_vel give
+  // pusht_goal::rearrange_bound with to_box true.
+  float h_bound(const float *pose, const float *goal) const {
+    if (!(max_agent_vel > 0.f))
+      return 0.f;
+    bool done[kNumTees];
+    float move = 0.f;
+    for (int i = 0; i < kNumTees; i++) {
+      done[i] = tee_at_goal(pose, goal, i);
+      const int b = pusht_multi_physics::tee_pose(i);
+      const float dx = std::max(0.f, std::fabs(pose[b] - goal[b]) - epsilon[b]);
+      const float dy = std::max(0.f, std::fabs(pose[b + 1] - goal[b + 1]) - epsilon[b + 1]);
+      const float dth = std::max(0.f, std::fabs(wrap_angle(pose[b + 2] - goal[b + 2])) - epsilon[b + 2]);
+      move = std::max(move, std::max(std::sqrt(dx * dx + dy * dy) / h_tee_vel,
+                                     pusht_goal::kYawPxPerRad * dth / max_agent_vel));
+    }
+    return approach_time(pose, done) + move;
+  }
+
+  // The adaptive heuristic (f_ada = g + h_ada), mj_pusht's #26 default: not admissible.
+  float h_adaptive(const float *pose, const float *goal) const {
+    bool done[kNumTees];
+    for (int i = 0; i < kNumTees; i++)
+      done[i] = tee_at_goal(pose, goal, i);
+    float h = h_ada_weight * h_rearrange_sum(pose, goal);
+    if (h_ada_approach_weight > 0.f)
+      h += h_ada_approach_weight * approach_time(pose, done);
+    return h;
+  }
+
+  // Adaptive IGHA* (Environments/README.md): Succ sets f_ada for the rearrange objective.
+  bool has_adaptive_heuristic() const { return rearrange; }
 
   bool tee_at_goal(const float *pose, const float *goal, int tee) const {
     const int b = pusht_multi_physics::tee_pose(tee);
@@ -839,6 +945,7 @@ public:
         neighbor->g + (rearrange
                            ? h_rearrange(neighbor->pose, goal->pose)
                            : h_cleared(neighbor->pose, neighbor->cleared));
+    neighbor->f_ada = want_f_ada ? neighbor->g + h_adaptive(neighbor->pose, goal->pose) : neighbor->f;
     return neighbor;
   }
 

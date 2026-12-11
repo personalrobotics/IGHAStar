@@ -458,8 +458,10 @@ def test_search_tree_holds_the_best_path_and_a_consistent_tree():
     # A finished search leaves nothing unexpanded below the best cost.
     assert int(((st == status["open"]) | (st == status["inactive"])).sum()) == 0
     # get_best_path's rows: the state, then its cost-to-come and time.
+    # The best cost is the goal vertex's g + h: h is the best-case cost from the goal region to the goal itself.
     g_column = tree.state_dim
-    assert abs(tree.best_cost - float(r["path"][0, g_column])) < 1e-5
+    goal_h = float(gp.heuristic(r["path"][:1, :g_column])[0])
+    assert abs(tree.best_cost - (float(r["path"][0, g_column]) + goal_h)) < 1e-5
     # The best path: root to the best solution's node. get_best_path has the same states and
     # costs-to-come, goal first and without the root.
     path = tree.path_to(tree.best_index)
