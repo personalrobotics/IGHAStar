@@ -14,9 +14,11 @@ the adaptive_heuristic_fn callback:
 
 Run:  python -m pytest tests/unit/planner/test_adaptive.py -v
 """
+import gc
 import math
 import pathlib
 import sys
+import weakref
 
 import pytest
 import torch
@@ -209,3 +211,23 @@ def test_h_ada_h_recovers_igha_with_a_trajectory_library():
     assert ada_profile[7] == base_profile[7]
     assert list(ada_profile[9]) == list(base_profile[9])
     torch.testing.assert_close(ada.get_best_path(), base.get_best_path(), rtol=0, atol=0)
+
+
+def test_a_rejected_config_frees_the_environment():
+    """A config check that throws in the constructor must not leak the environment and its Python callbacks."""
+
+    def rejected():
+        def h_ada(states):
+            return gp.heuristic(states)
+
+        ref = weakref.ref(h_ada)
+        configs = gp.make_configs("generic", gp.callbacks(adaptive_heuristic=h_ada), adaptive={"rho": 0.5})
+        try:
+            create_planner(configs)
+        except ValueError:
+            return ref
+        raise AssertionError("rho 0.5 must be rejected")
+
+    ref = rejected()
+    gc.collect()
+    assert ref() is None, "the environment built before the check still holds adaptive_heuristic_fn"

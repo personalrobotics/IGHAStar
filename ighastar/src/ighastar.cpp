@@ -274,8 +274,10 @@ public:
 
   IGHAStar(const py::dict &config, bool debug_ = false,
            int time_direction_ = 1) { // maybe have a debug mode?
-    // create environment using config:
-    env = new Environment(config, time_direction_);
+    // create environment using config. The guard owns it until the constructor finishes: a config check that
+    // throws below skips ~IGHAStar, and the environment (with its Python callbacks) must not leak.
+    std::unique_ptr<Environment> env_guard(new Environment(config, time_direction_));
+    env = env_guard.get();
     debug = debug_;
 
     for (const py::dict &section :
@@ -341,6 +343,7 @@ public:
     } else {
       preemptive_enabled = false;
     }
+    env_guard.release(); // constructed: ~IGHAStar deletes env from here on
   }
 
   ~IGHAStar() {
@@ -1563,8 +1566,9 @@ public:
     }
     if (config_utils::get_config_dict(config, "adaptive").second)
       throw std::invalid_argument("adaptive: Adaptive IGHA* is implemented for IGHAStar, not BiIGHAStar");
-    forward_search = new IGHAStar(config, debug_, 1);
+    std::unique_ptr<IGHAStar> forward_guard(new IGHAStar(config, debug_, 1)); // freed if the backward one throws
     backward_search = new IGHAStar(config, debug_, -1);
+    forward_search = forward_guard.release();
   }
 
   void sample_goals(std::shared_ptr<Node> backward_start,
