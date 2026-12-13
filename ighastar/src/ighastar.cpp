@@ -240,6 +240,12 @@ public:
   bool save_pruned_vertices = false;
   std::vector<std::shared_ptr<Node>> pruned;
 
+  // What a solution costs (config key solution_cost, Environments/README.md). f (default): g + h, h being a
+  // controller's last leg from the goal region to the goal. g: the goal region is the goal, so a solution costs
+  // the path to it. Omega, the best cost, is recorded in the same terms.
+  bool solution_cost_g = false;
+  float solution_cost(const Node &v) const { return solution_cost_g ? v.g : v.f; }
+
   // Test hook (tests/unit/planner/test_pruned_vertices_freed.py): with
   // watch_pruned set, each pruned vertex is watched through a weak_ptr, and
   // live_pruned() returns (still alive, watched). A vertex on a recorded path
@@ -287,6 +293,12 @@ public:
       if (section.contains("save_search_tree")) {
         save_pruned_vertices = section["save_search_tree"].cast<bool>();
       }
+      if (section.contains("solution_cost")) {
+        const std::string cost = section["solution_cost"].cast<std::string>();
+        if (cost != "f" && cost != "g")
+          throw std::invalid_argument("solution_cost must be \"f\" or \"g\", got \"" + cost + "\"");
+        solution_cost_g = cost == "g";
+      }
     }
 
     // Optional preemptive expansion configuration.
@@ -328,6 +340,9 @@ public:
       if (!(ada_rho_first >= 1.f))
         throw std::invalid_argument("adaptive.rho_first must be in [1, inf], got " + std::to_string(ada_rho_first));
       stash_pq = decltype(stash_pq)(StashCompare{true});
+      if (solution_cost_g)
+        throw std::invalid_argument("solution_cost: Adaptive IGHA* bounds a solution by f = g + h, so it takes "
+                                    "solution_cost f");
     }
     if (preemptive_enabled && max_preemptive > 0) {
       // Clamp the gating threshold into [1, max_preemptive].
@@ -798,7 +813,7 @@ public:
         Seen_hash.insert(neighbor->hash);
         if (goal_node_saved &&
             env->reached_goal_region(neighbor, goal_node_saved) &&
-            neighbor->f < Omega) {
+            solution_cost(*neighbor) < Omega) {
           if (first_goal_level < 0)
             first_goal_level = expanding_level;
           if (first_solution_expansion < 0)
@@ -806,10 +821,10 @@ public:
           SUCCESS = true;
           if (debug) {
             std::cout << "expansions: " << expansion_counter
-                      << " cost: " << neighbor->f << std::endl;
+                      << " cost: " << solution_cost(*neighbor) << std::endl;
           }
           best_path = reconstruct_path(neighbor, neighbor);
-          Omega = neighbor->f; // g + h: from the goal region a controller reaches the goal itself, h its best-case cost
+          Omega = solution_cost(*neighbor);
           best_path_list.push_back(best_path);
         }
       }
@@ -1010,10 +1025,10 @@ public:
           SUCCESS = true;
           if (debug) {
             std::cout << "expansions: " << expansion_counter
-                      << " cost: " << v->f << std::endl;
+                      << " cost: " << solution_cost(*v) << std::endl;
           }
           best_path = reconstruct_path(start_node, v);
-          Omega = v->f; // g + h: from the goal region a controller reaches the goal itself, h its best-case cost
+          Omega = solution_cost(*v);
           best_path_list.push_back(best_path);
           goal_reached =
               false; // set flag to false to continue searching for better paths
@@ -1263,10 +1278,10 @@ public:
         SUCCESS = true;
         if (debug) {
           std::cout << "(post search) expansions: " << expansion_counter
-                    << " cost: " << v->f << std::endl;
+                    << " cost: " << solution_cost(*v) << std::endl;
         }
         best_path = reconstruct_path(start_node_saved, v);
-        Omega = v->f; // g + h: from the goal region a controller reaches the goal itself, h its best-case cost
+        Omega = solution_cost(*v);
         best_path_list.push_back(best_path);
         goal_reached =
             false; // set flag to false to continue searching for better paths
@@ -1563,6 +1578,9 @@ public:
           throw std::invalid_argument("bidirectional_mode must be \"deterministic\" or \"fast\", got \"" + mode + "\"");
         deterministic = mode == "deterministic";
       }
+      if (section.contains("solution_cost") && section["solution_cost"].cast<std::string>() != "f")
+        throw std::invalid_argument("solution_cost: BiIGHAStar records a solution's cost as g + h, so it takes "
+                                    "solution_cost f");
     }
     if (config_utils::get_config_dict(config, "adaptive").second)
       throw std::invalid_argument("adaptive: Adaptive IGHA* is implemented for IGHAStar, not BiIGHAStar");

@@ -103,6 +103,9 @@ elevation representation only and rejects 4D tensors.
   Returns true if node `v` is within the goal region of `goal`.
   The goal region is where an inference-time controller (e.g. MPC) is known to drive the system to `goal`
   itself. So the search records a solution's cost as its f = g + h, with h the best-case cost of that last leg.
+  When the goal region is the goal itself, with no last leg to run, set `solution_cost: g` in the config (top
+  level or `experiment_info_default`; the default is `f`): a solution then costs its g. Adaptive IGHA* and
+  BiIGHA* take only `f`.
 
 **heuristic**
   ```cpp
@@ -391,7 +394,7 @@ Report keys:
 | `elapsed_s` | seconds since `search` started |
 | `expansions` | expansions so far (`BiIGHAStar`: both directions) |
 | `switches` | level switches so far |
-| `best_cost` | cost of the best solution (g + h at the goal region: see `reached_goal_region`), `None` before the first one. It never increases. |
+| `best_cost` | cost of the best solution (g + h at the goal region, or g with `solution_cost: g`: see `reached_goal_region`), `None` before the first one. It never increases. |
 | `solutions` | number of solutions found (`len(get_path_list())` at the end) |
 | `first_solution_expansion` | expansion count when the first solution was found, or `None` |
 | `level`, `Q_v`, `inactive_Q_v`, `Seen` | `IGHAStar`: the current level and queue sizes |
