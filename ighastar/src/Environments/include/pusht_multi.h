@@ -139,8 +139,10 @@ private:
   // Rearrange heuristics (node_info). h_admissible: the search's h is h_bound, an admissible and consistent bound
   // for any number of pushers and Ts; off, h_rearrange as before. h_tee_vel: the T speed h_bound assumes. The
   // adaptive heuristic for Adaptive IGHA* (f_ada) is mj_pusht's (#26): h_ada_weight * h_rearrange_sum +
-  // h_ada_approach_weight * approach_time.
+  // h_ada_approach_weight * approach_time. h_mode adaptive_form: the search's h is that same form (mj_pusht's
+  // search heuristic, #70), for every layout; h_admissible takes priority.
   bool h_admissible = false;
+  bool h_adaptive_form = false;
   bool want_f_ada = false; // the config runs Adaptive IGHA* (an adaptive section): only then is f_ada computed
   float h_tee_vel = 0.f;
   float h_ada_weight = 4.f, h_ada_approach_weight = 1.f;
@@ -320,6 +322,12 @@ public:
     // (Control_based_planning_benchmarks, scripts/utils/admissibility_check.py). At max_agent_vel it overestimated on 5 of the 1,000 trees.
     h_admissible = node_info.contains("h_admissible") && node_info["h_admissible"].cast<bool>();
     h_tee_vel = node_info.contains("h_tee_vel") ? node_info["h_tee_vel"].cast<float>() : 2.f * max_agent_vel;
+    if (node_info.contains("h_mode")) {
+      const auto mode = node_info["h_mode"].cast<std::string>();
+      if (mode != "default" && mode != "adaptive_form")
+        throw std::invalid_argument("pusht_multi h_mode must be default or adaptive_form, got " + mode);
+      h_adaptive_form = mode == "adaptive_form";
+    }
     if (node_info.contains("h_ada_weight"))
       h_ada_weight = node_info["h_ada_weight"].cast<float>();
     if (node_info.contains("h_ada_approach_weight"))
@@ -627,6 +635,8 @@ public:
   float h_rearrange(const float *pose, const float *goal) const {
     if (h_admissible)
       return h_bound(pose, goal);
+    if (h_adaptive_form)
+      return h_adaptive(pose, goal);
     if constexpr (kNumAgents == 1 && kNumTees == 1)
       return pusht_goal::rearrange_bound(pose, goal, epsilon, max_agent_vel, false);
     else

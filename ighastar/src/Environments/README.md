@@ -245,7 +245,10 @@ elevation representation only and rejects 4D tensors.
   section (f_ada = f otherwise). Its h_ada is mj_pusht's #26 heuristic
   (`node_info` `h_ada_weight` 4 · the summed legacy heuristic + `h_ada_approach_weight` 1 · the pusher's approach
   time). Pair it with `h_admissible: true`, which makes h an admissible, consistent bound for any number of Ts
-  (`h_tee_vel`, the T speed it assumes, defaults to 2 · `max_agent_vel`).
+  (`h_tee_vel`, the T speed it assumes, defaults to 2 · `max_agent_vel`). `h_mode: adaptive_form` makes the
+  search's own h that same h_ada form, for every layout including one pusher and one T (mj_pusht's search
+  heuristic, #70); it is not admissible. `h_mode: default` (the default) keeps the heuristic above, and
+  `h_admissible: true` takes priority over either.
 
 ### **Required Members**
 - `int time_direction;` - Direction of search: `1` for forward, `-1` for backward.

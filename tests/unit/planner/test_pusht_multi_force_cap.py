@@ -7,6 +7,8 @@ labeler's bound only in its own state layout (one pusher, one T).
    check can tell.
 2. The root's f - g is the heuristic at the start. With one pusher and one T it is pusht_goal::rearrange_bound
    (to the cell centre); with two pushers and one T (the T at index 4) it is the indexed sum over the T.
+3. With h_mode adaptive_form (#70) the root's f - g is h_ada_weight * the indexed sum + h_ada_approach_weight *
+   the approach time, for one T and for two Ts. h_admissible takes priority, and an unknown h_mode is refused.
 """
 import copy
 import hashlib
@@ -106,3 +108,69 @@ def test_root_heuristic_matches_layout(agents):
     s, g = start.tolist(), goal.tolist()
     want = _rearrange_bound(s, g, 500.0) if agents == 1 else _indexed_sum(s, g, 500.0, 2 * agents)
     assert h == pytest.approx(want, rel=1e-4)
+
+
+CONFIG_2T = REPO / "examples" / "standalone" / "Configs" / "pusht_multi_2T1O_rearrange.yml"
+
+
+def _approach(s, tees, vmax):  # pusht_multi approach_time: one pusher at rest, Ts at rest and none at its goal
+    cx = [s[0]] + [s[2 + 3 * i] - math.sin(s[4 + 3 * i]) * 45.94 for i in range(tees)]
+    cy = [s[1]] + [s[3 + 3 * i] + math.cos(s[4 + 3 * i]) * 45.94 for i in range(tees)]
+    r = [15.0] + [76.6] * tees
+    t = [0.0] + [math.inf] * tees
+    for _ in range(tees):  # Bellman-Ford over the bodies; a T can be reached through another T
+        for i in range(tees + 1):
+            for j in range(1, tees + 1):
+                gap = max(0.0, math.hypot(cx[i] - cx[j], cy[i] - cy[j]) - r[i] - r[j])
+                t[j] = min(t[j], t[i] + gap / vmax)
+    return min(t[1:])
+
+
+def _adaptive_form_cfg(tees, **node):
+    cfg = _cfg(expansions=1) if tees == 1 else yaml.safe_load(CONFIG_2T.read_text())
+    cfg["experiment_info_default"].update(max_expansions=1, hysteresis=40, save_search_tree=True)
+    cfg["experiment_info_default"]["node_info"].update(node)
+    return cfg
+
+
+def _root_h(cfg, start, goal):
+    planner = create_planner(cfg, bidirectional=False)
+    planner.search(start.clone(), goal.clone(), WORLD, 1, 40, False)
+    tree = planner.get_search_tree()
+    root = int(np.flatnonzero(tree.parents.numpy() < 0)[0])
+    return float(tree.f[root] - tree.g[root])
+
+
+def _tees_start_goal(tees):
+    start, goal = torch.zeros(4 + 6 * tees), torch.zeros(4 + 6 * tees)
+    start[0:2] = goal[0:2] = torch.tensor([60.0, 450.0])
+    poses = [(300.0, 250.0, 0.3), (150.0, 120.0, -1.0)][:tees]
+    goals = [(200.0, 240.0, -0.2), (380.0, 380.0, 2.0)][:tees]
+    for i in range(tees):
+        start[2 + 3 * i:5 + 3 * i] = torch.tensor(poses[i])
+        goal[2 + 3 * i:5 + 3 * i] = torch.tensor(goals[i])
+    return start, goal
+
+
+@pytest.mark.parametrize("tees", [1, 2])
+def test_adaptive_form_h(tees):
+    start, goal = _tees_start_goal(tees)
+    h = _root_h(_adaptive_form_cfg(tees, h_mode="adaptive_form", h_ada_weight=3.0, h_ada_approach_weight=2.0),
+                start, goal)
+    s, g = start.tolist(), goal.tolist()
+    legacy = sum(_indexed_sum(s, g, 500.0, 2 + 3 * i) for i in range(tees))
+    assert h == pytest.approx(3.0 * legacy + 2.0 * _approach(s, tees, 500.0), rel=1e-4)
+    # the default is unchanged: one T keeps the labeler's bound, two Ts the plain indexed sum
+    default = _root_h(_adaptive_form_cfg(tees, h_mode="default"), start, goal)
+    assert default == pytest.approx(_rearrange_bound(s, g, 500.0) if tees == 1 else legacy, rel=1e-4)
+
+
+def test_adaptive_form_yields_to_h_admissible():
+    start, goal = _tees_start_goal(2)
+    both = _root_h(_adaptive_form_cfg(2, h_mode="adaptive_form", h_admissible=True), start, goal)
+    assert both == pytest.approx(_root_h(_adaptive_form_cfg(2, h_admissible=True), start, goal), rel=1e-6)
+
+
+def test_unknown_h_mode_is_refused():
+    with pytest.raises(Exception, match="h_mode"):
+        create_planner(_adaptive_form_cfg(2, h_mode="adaptive"), bidirectional=False)
