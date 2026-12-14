@@ -102,6 +102,12 @@ PUSHT_HD inline float subopt(float best_cost, float min_f, float min_edge_cost) 
 // xy, T Ts' x y yaw, then the same bodies' velocities (pusht_multi_physics.h).
 namespace multi {
 
+// h_bound's default T speed (node_info h_tee_vel unset), as a multiple of max_agent_vel. On 1,000 phys10k trees
+// (918M edges) a T moved up to 92 px in one 0.33 s edge (279 px/s), faster than the pusher. At 2x, h_bound
+// overestimated no best-path vertex and had no inconsistent edge (Control_based_planning_benchmarks,
+// scripts/utils/admissibility_check.py); at 1x it overestimated on 5 of the 1,000 trees.
+constexpr float kTeeVelPerAgentVel = 2.f;
+
 template <int A, int T>
 struct Layout {
   static constexpr int kStateDim = 4 * A + 6 * T;

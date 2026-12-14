@@ -45,6 +45,9 @@ def _cfg(tees, **node):
         info["LCR"] = info["LCR"][0:2] + info["LCR"][2:5] * 3
         info["near_meet_config"]["cost_function_weights"] = [-1.0] * 22
         info["node_info"]["num_tees"] = 3
+    for i in range(tees):  # at-rest goals, as the swap farms: each T's velocity entries of epsilon
+        v = 4 + 3 * tees + 3 * i
+        info["epsilon"][v:v + 3] = [5.0, 5.0, 0.05]
     info.update(max_expansions=300, hysteresis=40, save_search_tree=True)
     info["node_info"].update(node)
     return cfg
@@ -143,6 +146,11 @@ def test_h_bound_and_h_ada_match_numpy(tees):
     h, h_ada = tree.f.numpy() - g, tree.f_ada.numpy() - g
     want = _h_bound(p, goal, eps, tees, vmax, 2.0 * vmax)
     np.testing.assert_allclose(h, want, rtol=1e-4, atol=1e-4)
+    if tees == 3:  # a T in its goal box but still moving is not at its goal; dropping that test fails here (not on 2)
+        in_box = [(np.abs(q[:, :2] - goal[2 + 3 * i:4 + 3 * i]) < eps[2 + 3 * i:4 + 3 * i]).all(1)
+                  & (np.abs(_wrap(q[:, 2] - goal[4 + 3 * i])) < eps[4 + 3 * i]) for i, q in enumerate(_layout(p, tees)[0])]
+        moving_in_box = np.column_stack(in_box) & ~np.column_stack(_done(p, goal, eps, tees))
+        assert moving_in_box.any(), "no T is in its goal box while moving, so the check cannot tell"
     non_root = tree.parents.numpy() >= 0  # the root's f_ada is its f (ighastar.cpp)
     want_ada = _h_ada(p, goal, eps, tees, vmax, 3.0, 0.5)
     np.testing.assert_allclose(h_ada[non_root], want_ada[non_root], rtol=1e-4, atol=1e-4)

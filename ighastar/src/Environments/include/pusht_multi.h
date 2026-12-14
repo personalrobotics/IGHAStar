@@ -42,11 +42,6 @@ inline size_t calc_hash(float *pose, const float *resolution) {
 #include "progress_counters.h"
 #include "trajectory_export.h"
 
-// The shared goal math (pusht_goal::multi) indexes the state the way pusht_multi_physics lays it out.
-static_assert(pusht_goal::multi::Layout<pusht_multi_physics::kNumAgents, pusht_multi_physics::kNumTees>::kStateDim ==
-                  pusht_multi_physics::kStateDim,
-              "pusht_goal::multi::Layout must match pusht_multi_physics's state layout");
-
 // A stored trajectory matches this query when its goal is within tolerance
 // and, if a map was saved with it, that map is the one loaded now. An empty
 // stored goal is a library from before stamps existed, and it is kept.
@@ -320,11 +315,8 @@ public:
       throw std::invalid_argument("pusht_multi start_overlap_px must be non-negative");
     // One agent moves per successor. The others are commanded to hold.
     n_succ = kNumAgents * (n_directions * int(action_radii.size()) + 1);
-    // On 1,000 phys10k trees (918M edges), a T moved up to 92 px in one 0.33 s edge (279 px/s), faster than the
-    // pusher. At 2 * max_agent_vel h_bound overestimated no best-path vertex and had no inconsistent edge
-    // (Control_based_planning_benchmarks, scripts/utils/admissibility_check.py). At max_agent_vel it overestimated on 5 of the 1,000 trees.
     h_admissible = node_info.contains("h_admissible") && node_info["h_admissible"].cast<bool>();
-    h_tee_vel = node_info.contains("h_tee_vel") ? node_info["h_tee_vel"].cast<float>() : 2.f * max_agent_vel;
+    h_tee_vel = node_info.contains("h_tee_vel") ? node_info["h_tee_vel"].cast<float>() : pusht_goal::multi::kTeeVelPerAgentVel * max_agent_vel;
     if (node_info.contains("h_ada_weight"))
       h_ada_weight = node_info["h_ada_weight"].cast<float>();
     if (node_info.contains("h_ada_approach_weight"))
@@ -698,11 +690,7 @@ public:
       }
       return true;
     }
-    for (int i = 0; i < kNumTees; i++) {
-      if (!tee_at_goal(v->pose, goal->pose, i))
-        return false;
-    }
-    return true;
+    return pusht_goal::multi::all_at_goal<kNumAgents, kNumTees>(v->pose, goal->pose, epsilon);
   }
 
   bool finite_pose(const float *pose) const {
