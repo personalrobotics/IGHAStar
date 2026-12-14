@@ -8,6 +8,8 @@
 - f_ada - g is mj_pusht's #26 heuristic: h_ada_weight * the summed legacy + h_ada_approach_weight * approach, computed
   only when the config runs Adaptive IGHA* (f_ada = f otherwise).
 - An Adaptive IGHA* search runs on two Ts.
+- h_bound and the goal test live in pusht_goal.h (pusht_goal::multi), which the tree labeler also includes; the
+  checks run for one, two and three Ts.
 
 Run:  python -m pytest tests/unit/planner/test_pusht_multi_heuristics.py -v
 """
@@ -36,13 +38,23 @@ def _cfg(tees, **node):
     name = "pusht_multi_slot_1T_rearrange.yml" if tees == 1 else "pusht_multi_2T1O_rearrange.yml"
     cfg = copy.deepcopy(yaml.safe_load(open(CONFIGS / name)))
     info = cfg["experiment_info_default"]
+    if tees == 3:  # the 2-T config widened by one T: pusher, x y yaw per T, then the same for velocities
+        for k in ("resolution", "tolerance", "epsilon"):
+            v = info[k]
+            info[k] = v[0:2] + v[2:5] * 3 + v[8:10] + v[10:13] * 3
+        info["LCR"] = info["LCR"][0:2] + info["LCR"][2:5] * 3
+        info["near_meet_config"]["cost_function_weights"] = [-1.0] * 22
+        info["node_info"]["num_tees"] = 3
+    for i in range(tees):  # at-rest goals, as the swap farms: each T's velocity entries of epsilon
+        v = 4 + 3 * tees + 3 * i
+        info["epsilon"][v:v + 3] = [5.0, 5.0, 0.05]
     info.update(max_expansions=300, hysteresis=40, save_search_tree=True)
     info["node_info"].update(node)
     return cfg
 
 
 def _start_goal(tees):
-    tee_poses = [(150.0, 160.0, 0.3), (360.0, 350.0, 1.2)][:tees]
+    tee_poses = [(150.0, 160.0, 0.3), (360.0, 350.0, 1.2), (380.0, 120.0, -2.0)][:tees]
     n = (2 + 3 * tees) * 2
     start, goal = torch.zeros(n), torch.zeros(n)
     start[0:2] = torch.tensor([70.0, 440.0])
@@ -124,7 +136,7 @@ def _tree(cfg, tees, adaptive=False):
     return tree, goal.numpy().astype(np.float64)
 
 
-@pytest.mark.parametrize("tees", [1, 2])
+@pytest.mark.parametrize("tees", [1, 2, 3])
 def test_h_bound_and_h_ada_match_numpy(tees):
     cfg = _cfg(tees, h_admissible=True, h_ada_weight=3.0, h_ada_approach_weight=0.5)
     info, node = cfg["experiment_info_default"], cfg["experiment_info_default"]["node_info"]
@@ -134,6 +146,11 @@ def test_h_bound_and_h_ada_match_numpy(tees):
     h, h_ada = tree.f.numpy() - g, tree.f_ada.numpy() - g
     want = _h_bound(p, goal, eps, tees, vmax, 2.0 * vmax)
     np.testing.assert_allclose(h, want, rtol=1e-4, atol=1e-4)
+    if tees == 3:  # a T in its goal box but still moving is not at its goal; dropping that test fails here (not on 2)
+        in_box = [(np.abs(q[:, :2] - goal[2 + 3 * i:4 + 3 * i]) < eps[2 + 3 * i:4 + 3 * i]).all(1)
+                  & (np.abs(_wrap(q[:, 2] - goal[4 + 3 * i])) < eps[4 + 3 * i]) for i, q in enumerate(_layout(p, tees)[0])]
+        moving_in_box = np.column_stack(in_box) & ~np.column_stack(_done(p, goal, eps, tees))
+        assert moving_in_box.any(), "no T is in its goal box while moving, so the check cannot tell"
     non_root = tree.parents.numpy() >= 0  # the root's f_ada is its f (ighastar.cpp)
     want_ada = _h_ada(p, goal, eps, tees, vmax, 3.0, 0.5)
     np.testing.assert_allclose(h_ada[non_root], want_ada[non_root], rtol=1e-4, atol=1e-4)

@@ -21,6 +21,14 @@ constexpr float kAgentRadius = 15.f;               // pusht_multi_physics.h kAge
 constexpr float kDiskY = 45.94f, kDiskR = 76.6f;   // mj_pusht approach_time: the T's enclosing disk
 constexpr float kMovingV = 1.f, kMovingW = 0.01f;  // mj_pusht approach_time: a T already moving
 
+PUSHT_HD inline bool is_finite(float x) {
+#ifdef __CUDA_ARCH__
+  return isfinite(x);
+#else
+  return std::isfinite(x);
+#endif
+}
+
 PUSHT_HD inline float wrap_pi(float dth) {
   const float pi = 3.14159265358979323846f;
   while (dth > pi) dth -= 2.f * pi;
@@ -88,5 +96,111 @@ PUSHT_HD inline float subopt(float best_cost, float min_f, float min_edge_cost) 
   float denom = min_f + min_edge_cost;
   return denom > 0.f ? best_cost / denom : INFINITY;
 }
+
+// Any number of pushers A and Ts T: pusht_multi's state layout, goal test and admissible bound. pusht_multi.h's
+// search calls these, and the tree labeler includes this header, so both use one copy. The state is A pushers'
+// xy, T Ts' x y yaw, then the same bodies' velocities (pusht_multi_physics.h).
+namespace multi {
+
+// h_bound's default T speed (node_info h_tee_vel unset), as a multiple of max_agent_vel. On 1,000 phys10k trees
+// (918M edges) a T moved up to 92 px in one 0.33 s edge (279 px/s), faster than the pusher. At 2x, h_bound
+// overestimated no best-path vertex and had no inconsistent edge (Control_based_planning_benchmarks,
+// scripts/utils/admissibility_check.py); at 1x it overestimated on 5 of the 1,000 trees.
+constexpr float kTeeVelPerAgentVel = 2.f;
+
+template <int A, int T>
+struct Layout {
+  static constexpr int kStateDim = 4 * A + 6 * T;
+  PUSHT_HD static constexpr int agent_pose(int i) { return 2 * i; }
+  PUSHT_HD static constexpr int tee_pose(int i) { return 2 * A + 3 * i; }
+  PUSHT_HD static constexpr int agent_vel(int i) { return 2 * A + 3 * T + 2 * i; }
+  PUSHT_HD static constexpr int tee_vel(int i) { return 2 * A + 3 * T + 2 * A + 3 * i; }
+};
+
+// T `tee` at its goal: pose within epsilon of the goal's, and at rest (its velocity entries of epsilon).
+template <int A, int T>
+PUSHT_HD inline bool tee_at_goal(const float *pose, const float *goal, const float *epsilon, int tee) {
+  const int b = Layout<A, T>::tee_pose(tee), v = Layout<A, T>::tee_vel(tee);
+  return fabsf(pose[b] - goal[b]) < epsilon[b] && fabsf(pose[b + 1] - goal[b + 1]) < epsilon[b + 1] &&
+         fabsf(wrap_pi(pose[b + 2] - goal[b + 2])) < epsilon[b + 2] && fabsf(pose[v]) < epsilon[v] &&
+         fabsf(pose[v + 1]) < epsilon[v + 1] && fabsf(pose[v + 2]) < epsilon[v + 2];
+}
+
+// The rearrangement goal: every T at its goal.
+template <int A, int T>
+PUSHT_HD inline bool all_at_goal(const float *pose, const float *goal, const float *epsilon) {
+  for (int i = 0; i < T; i++)
+    if (!tee_at_goal<A, T>(pose, goal, epsilon, i))
+      return false;
+  return true;
+}
+
+// mj_pusht planar::approach_time (#26) with every pusher as a source: the shortest time for a pusher, at
+// max_agent_vel, to touch a T not at its goal (done[i] false), possibly through a chain of Ts. Gaps are lower
+// bounds on surface distance from enclosing disks (the pusher's radius; for a T a disk of kDiskR centred kDiskY
+// along its stem). A T already moving is reached at time 0. 0 when every T is done.
+template <int A, int T>
+PUSHT_HD inline float approach_time(const float *pose, const bool *done, float max_agent_vel) {
+  constexpr int n = A + T;
+  float cx[n], cy[n], r[n], t[n];
+  for (int i = 0; i < A; i++) {
+    const int p = Layout<A, T>::agent_pose(i);
+    cx[i] = pose[p];
+    cy[i] = pose[p + 1];
+    r[i] = kAgentRadius;
+    t[i] = 0.f;
+  }
+  for (int i = 0; i < T; i++) {
+    const int b = Layout<A, T>::tee_pose(i), v = Layout<A, T>::tee_vel(i), k = A + i;
+    cx[k] = pose[b] - sinf(pose[b + 2]) * kDiskY;
+    cy[k] = pose[b + 1] + cosf(pose[b + 2]) * kDiskY;
+    r[k] = kDiskR;
+    const bool moving = fabsf(pose[v]) > kMovingV || fabsf(pose[v + 1]) > kMovingV || fabsf(pose[v + 2]) > kMovingW;
+    t[k] = moving ? 0.f : INFINITY;
+  }
+  const float s = max_agent_vel > 0.f ? max_agent_vel : INFINITY;
+  for (int round = 0; round < n - 1; round++) // Bellman-Ford over the bodies
+    for (int i = 0; i < n; i++) {
+      if (!is_finite(t[i]))
+        continue;
+      for (int j = A; j < n; j++) {
+        const float gap = fmaxf(0.f, hypotf(cx[i] - cx[j], cy[i] - cy[j]) - r[i] - r[j]);
+        t[j] = fminf(t[j], t[i] + gap / s);
+      }
+    }
+  float best = INFINITY;
+  bool any = false;
+  for (int i = 0; i < T; i++)
+    if (!done[i]) {
+      best = fminf(best, t[A + i]);
+      any = true;
+    }
+  return any && is_finite(best) ? best : 0.f;
+}
+
+// Admissible bound (node_info h_admissible): approach_time plus the largest remaining move over the Ts not at
+// their goal. No T moves before a pusher reaches it, and each T then needs its own move. A T's move is the larger
+// of its distance to the goal box over h_tee_vel and its yaw error beyond the goal box at max_agent_vel /
+// kYawPxPerRad rad/s (translation and rotation happen at once). One pusher, one T and h_tee_vel = max_agent_vel
+// give rearrange_bound with to_box true.
+template <int A, int T>
+PUSHT_HD inline float h_bound(const float *pose, const float *goal, const float *epsilon, float max_agent_vel,
+                              float h_tee_vel) {
+  if (!(max_agent_vel > 0.f))
+    return 0.f;
+  bool done[T];
+  float move = 0.f;
+  for (int i = 0; i < T; i++) {
+    done[i] = tee_at_goal<A, T>(pose, goal, epsilon, i);
+    const int b = Layout<A, T>::tee_pose(i);
+    const float dx = fmaxf(0.f, fabsf(pose[b] - goal[b]) - epsilon[b]);
+    const float dy = fmaxf(0.f, fabsf(pose[b + 1] - goal[b + 1]) - epsilon[b + 1]);
+    const float dth = fmaxf(0.f, fabsf(wrap_pi(pose[b + 2] - goal[b + 2])) - epsilon[b + 2]);
+    move = fmaxf(move, fmaxf(sqrtf(dx * dx + dy * dy) / h_tee_vel, kYawPxPerRad * dth / max_agent_vel));
+  }
+  return approach_time<A, T>(pose, done, max_agent_vel) + move;
+}
+
+}  // namespace multi
 
 }  // namespace pusht_goal

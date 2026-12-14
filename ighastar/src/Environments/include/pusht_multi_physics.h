@@ -16,6 +16,8 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "pusht_goal.h"  // pusht_goal::multi::Layout: the state layout, shared with the goal test and the labeler
+
 #ifndef PUSHT_MULTI_AGENTS
 #define PUSHT_MULTI_AGENTS 1
 #endif
@@ -38,7 +40,8 @@ constexpr cpFloat kTeeLength = 4.0;
 constexpr cpFloat kShapeFriction = 1.0;
 constexpr int kNumAgents = PUSHT_MULTI_AGENTS;
 constexpr int kNumTees = PUSHT_MULTI_TEES;
-constexpr int kStateDim = 4 * kNumAgents + 6 * kNumTees;
+using Layout = pusht_goal::multi::Layout<kNumAgents, kNumTees>;
+constexpr int kStateDim = Layout::kStateDim;
 constexpr int kDefaultSubsteps = 10;
 constexpr cpCollisionType kTypeDynamic = 2;
 constexpr int kMaxWalls = 32;
@@ -62,12 +65,10 @@ inline float contact_friction_mu() {
   return static_cast<float>(kShapeFriction * kShapeFriction);
 }
 
-inline int agent_pose(int i) { return 2 * i; }
-inline int tee_pose(int i) { return 2 * kNumAgents + 3 * i; }
-inline int agent_vel(int i) { return 2 * kNumAgents + 3 * kNumTees + 2 * i; }
-inline int tee_vel(int i) {
-  return 2 * kNumAgents + 3 * kNumTees + 2 * kNumAgents + 3 * i;
-}
+inline int agent_pose(int i) { return Layout::agent_pose(i); }
+inline int tee_pose(int i) { return Layout::tee_pose(i); }
+inline int agent_vel(int i) { return Layout::agent_vel(i); }
+inline int tee_vel(int i) { return Layout::tee_vel(i); }
 
 struct World {
   cpSpace *space = nullptr;
