@@ -42,6 +42,11 @@ inline size_t calc_hash(float *pose, const float *resolution) {
 #include "progress_counters.h"
 #include "trajectory_export.h"
 
+// The shared goal math (pusht_goal::multi) indexes the state the way pusht_multi_physics lays it out.
+static_assert(pusht_goal::multi::Layout<pusht_multi_physics::kNumAgents, pusht_multi_physics::kNumTees>::kStateDim ==
+                  pusht_multi_physics::kStateDim,
+              "pusht_goal::multi::Layout must match pusht_multi_physics's state layout");
+
 // A stored trajectory matches this query when its goal is within tolerance
 // and, if a map was saved with it, that map is the one loaded now. An empty
 // stored goal is a library from before stamps existed, and it is kept.
@@ -644,70 +649,14 @@ public:
     return max_agent_vel > 0.f ? dist / max_agent_vel : 0.f;
   }
 
-  // mj_pusht planar::approach_time (#26) with every pusher as a source: the shortest time for a pusher, at
-  // max_agent_vel, to touch a T not at its goal (done[i] false), possibly through a chain of Ts. Gaps are lower
-  // bounds on surface distance from enclosing disks (the pusher's radius; for a T a disk of pusht_goal::kDiskR
-  // centred pusht_goal::kDiskY along its stem). A T already moving is reached at time 0. 0 when every T is done.
+  // mj_pusht planar::approach_time (#26): pusht_goal::multi::approach_time, shared with the tree labeler.
   float approach_time(const float *pose, const bool *done) const {
-    constexpr int n = kNumAgents + kNumTees;
-    float cx[n], cy[n], r[n], t[n];
-    for (int i = 0; i < kNumAgents; i++) {
-      const int p = pusht_multi_physics::agent_pose(i);
-      cx[i] = pose[p];
-      cy[i] = pose[p + 1];
-      r[i] = float(pusht_multi_physics::kAgentRadius);
-      t[i] = 0.f;
-    }
-    for (int i = 0; i < kNumTees; i++) {
-      const int b = pusht_multi_physics::tee_pose(i), v = pusht_multi_physics::tee_vel(i), k = kNumAgents + i;
-      cx[k] = pose[b] - std::sin(pose[b + 2]) * pusht_goal::kDiskY;
-      cy[k] = pose[b + 1] + std::cos(pose[b + 2]) * pusht_goal::kDiskY;
-      r[k] = pusht_goal::kDiskR;
-      const bool moving = std::fabs(pose[v]) > pusht_goal::kMovingV ||
-                          std::fabs(pose[v + 1]) > pusht_goal::kMovingV ||
-                          std::fabs(pose[v + 2]) > pusht_goal::kMovingW;
-      t[k] = moving ? 0.f : INFINITY;
-    }
-    const float s = max_agent_vel > 0.f ? max_agent_vel : INFINITY;
-    for (int round = 0; round < n - 1; round++) // Bellman-Ford over the bodies
-      for (int i = 0; i < n; i++) {
-        if (!std::isfinite(t[i]))
-          continue;
-        for (int j = kNumAgents; j < n; j++) {
-          const float gap = std::max(0.f, std::hypot(cx[i] - cx[j], cy[i] - cy[j]) - r[i] - r[j]);
-          t[j] = std::min(t[j], t[i] + gap / s);
-        }
-      }
-    float best = INFINITY;
-    bool any = false;
-    for (int i = 0; i < kNumTees; i++)
-      if (!done[i]) {
-        best = std::min(best, t[kNumAgents + i]);
-        any = true;
-      }
-    return any && std::isfinite(best) ? best : 0.f;
+    return pusht_goal::multi::approach_time<kNumAgents, kNumTees>(pose, done, max_agent_vel);
   }
 
-  // Admissible bound (h_admissible): approach_time plus the largest remaining move over the Ts not at their
-  // goal. No T moves before a pusher reaches it, and each T then needs its own move. A T's move is the larger of
-  // its distance to the goal box over h_tee_vel and its yaw error beyond the goal box at max_agent_vel / 40 rad/s
-  // (translation and rotation happen at once). One pusher, one T and h_tee_vel = max_agent_vel give
-  // pusht_goal::rearrange_bound with to_box true.
+  // Admissible bound (h_admissible): pusht_goal::multi::h_bound, shared with the tree labeler.
   float h_bound(const float *pose, const float *goal) const {
-    if (!(max_agent_vel > 0.f))
-      return 0.f;
-    bool done[kNumTees];
-    float move = 0.f;
-    for (int i = 0; i < kNumTees; i++) {
-      done[i] = tee_at_goal(pose, goal, i);
-      const int b = pusht_multi_physics::tee_pose(i);
-      const float dx = std::max(0.f, std::fabs(pose[b] - goal[b]) - epsilon[b]);
-      const float dy = std::max(0.f, std::fabs(pose[b + 1] - goal[b + 1]) - epsilon[b + 1]);
-      const float dth = std::max(0.f, std::fabs(wrap_angle(pose[b + 2] - goal[b + 2])) - epsilon[b + 2]);
-      move = std::max(move, std::max(std::sqrt(dx * dx + dy * dy) / h_tee_vel,
-                                     pusht_goal::kYawPxPerRad * dth / max_agent_vel));
-    }
-    return approach_time(pose, done) + move;
+    return pusht_goal::multi::h_bound<kNumAgents, kNumTees>(pose, goal, epsilon, max_agent_vel, h_tee_vel);
   }
 
   // The adaptive heuristic (f_ada = g + h_ada), mj_pusht's #26 default: not admissible.
@@ -724,15 +673,9 @@ public:
   // Adaptive IGHA* (Environments/README.md): Succ sets f_ada for the rearrange objective.
   bool has_adaptive_heuristic() const { return rearrange; }
 
+  // At its goal and at rest (mj_pusht planar::tee_at_rest): pusht_goal::multi::tee_at_goal.
   bool tee_at_goal(const float *pose, const float *goal, int tee) const {
-    const int b = pusht_multi_physics::tee_pose(tee);
-    // At rest too (mj_pusht planar::tee_at_rest): the T velocity entries of epsilon.
-    const int v = pusht_multi_physics::tee_vel(tee);
-    return std::fabs(pose[b] - goal[b]) < epsilon[b] &&
-           std::fabs(pose[b + 1] - goal[b + 1]) < epsilon[b + 1] &&
-           std::fabs(wrap_angle(pose[b + 2] - goal[b + 2])) < epsilon[b + 2] &&
-           std::fabs(pose[v]) < epsilon[v] && std::fabs(pose[v + 1]) < epsilon[v + 1] &&
-           std::fabs(pose[v + 2]) < epsilon[v + 2];
+    return pusht_goal::multi::tee_at_goal<kNumAgents, kNumTees>(pose, goal, epsilon, tee);
   }
 
   // Clear: a tee counts as cleared only if the whole tee is in the exit box
