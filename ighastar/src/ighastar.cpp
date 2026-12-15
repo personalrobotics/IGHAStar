@@ -2063,7 +2063,8 @@ public:
         if (goal_reached and not is_forward) {
           std::vector<bool> connection_valid;
           std::vector<std::vector<float>> trajectories;
-          search->env->solve_2pBVP({{v, start_node}}, connection_valid,
+          // goal_node is the overall start; pairs are (forward node, backward node), as in NearMeet.
+          search->env->solve_2pBVP({{goal_node, v}}, connection_valid,
                                    trajectories);
           if (connection_valid.empty() || !connection_valid[0]) {
             if (debug) {
@@ -2348,7 +2349,7 @@ public:
     std::vector<std::shared_ptr<Node>> open(tree_utils::heap_container(search->Q_v).begin(),
                                             tree_utils::heap_container(search->Q_v).end());
     open.insert(open.end(), search->inactive_Q_v.begin(), search->inactive_Q_v.end());
-    std::sort(open.begin(), open.end(), [](const auto &a, const auto &b) { return a->f < b->f; });
+    std::sort(open.begin(), open.end(), [](const auto &a, const auto &b) { return a->f_before(*b); });
     for (const auto &v : open) {
       if (v->f >= shared_Omega.load())
         break;
@@ -2356,7 +2357,7 @@ public:
       if (goal && !is_forward) {
         std::vector<bool> valid;
         std::vector<std::vector<float>> trajectories;
-        search->env->solve_2pBVP({{v, start_node}}, valid, trajectories);
+        search->env->solve_2pBVP({{goal_node, v}}, valid, trajectories);  // overall start -> v, as the worker
         goal = !valid.empty() && valid[0];
       }
       if (goal) {

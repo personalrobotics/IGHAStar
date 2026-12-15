@@ -123,9 +123,9 @@ def simple():
     bitmap = get_map(cfg0["map"]["name"], resolve_map_dir(cfg0["map"]["dir"]), cfg0["map"]["size"], node)
     start = torch.tensor([41.0, 141.0])
 
-    def search(goal_, budget, bidirectional, warmstart=None, warmstart_backward=None):
+    def search(goal_, budget, bidirectional, warmstart=None, warmstart_backward=None, **info):
         cfg = copy.deepcopy(cfg0)
-        cfg["experiment_info_default"].update(max_expansions=budget, hysteresis=1)
+        cfg["experiment_info_default"].update(max_expansions=budget, hysteresis=1, **info)
         planner = create_planner(cfg, bidirectional=bidirectional)
         kw = dict(warmstart=None if warmstart is None else str(warmstart))
         if bidirectional:
@@ -235,14 +235,16 @@ def test_a_farm_file_returns_the_whole_path(saved, tmp_path):
 
 
 def test_clearing_objective_f_is_restored(tmp_path):
-    """The clearing objective's h counts the Ts a vertex remembers clearing (restored with it), as the search's
-    make_neighbor does: loaded toward the same goal, every vertex has the f the search saved."""
+    """The clearing objective's h counts the Ts a vertex remembers clearing, as the search's make_neighbor does: loaded
+    toward the same goal, every vertex has the f the search saved. The exit (512-660 px) just fits a T, so Ts cross
+    it within an edge; a file without edge states keeps those clears through its saved flags (`cleared`)."""
     import copy
 
     import yaml
 
     cfg = yaml.safe_load(open(REPO / "examples" / "standalone" / "Configs" / "pusht_multi_2T1O_clear.yml"))
     cfg["experiment_info_default"].update(max_expansions=3000, hysteresis=40, save_search_tree=True)
+    cfg["experiment_info_default"]["node_info"]["exit_x1"] = 660.0
     start = torch.zeros(16)
     start[0:2] = torch.tensor([300.0, 250.0])
     start[2:5] = torch.tensor([440.0, 250.0, 1.57])
@@ -250,16 +252,20 @@ def test_clearing_objective_f_is_restored(tmp_path):
     planner = create_planner(copy.deepcopy(cfg), bidirectional=False)
     planner.search(start.clone(), start.clone(), WORLD, 3000, 40, True)
     tree = planner.get_search_tree()
-    path = tmp_path / "clear.npz"
-    save_search_tree(tree, str(path))
-    warm = create_planner(copy.deepcopy(cfg), bidirectional=False)
-    warm.search(start.clone(), start.clone(), WORLD, 1, 40, True, warmstart=str(path))
-    again = {tuple(p): f for p, f in zip(warm.get_search_tree().poses.numpy().tolist(), warm.get_search_tree().f.numpy())}
-    pairs = [(f, again[tuple(p)]) for p, f in zip(tree.poses.numpy().tolist(), tree.f.numpy()) if tuple(p) in again]
-    assert len(pairs) > 0.9 * tree.num_nodes
-    saved_f, loaded_f = (np.array(x) for x in zip(*pairs))
-    np.testing.assert_allclose(loaded_f, saved_f, atol=1e-5)
-
+    full = tmp_path / "clear.npz"
+    save_search_tree(tree, str(full))
+    z = dict(np.load(full))
+    edgeless = tmp_path / "clear_edgeless.npz"
+    np.savez(edgeless, **{k: v for k, v in z.items() if k not in ("edges", "intermediate_times", "has_times")})
+    for path in (full, edgeless):
+        warm = create_planner(copy.deepcopy(cfg), bidirectional=False)
+        warm.search(start.clone(), start.clone(), WORLD, 1, 40, True, warmstart=str(path))
+        w = warm.get_search_tree()
+        again = {tuple(p): f for p, f in zip(w.poses.numpy().tolist(), w.f.numpy())}
+        pairs = [(f, again[tuple(p)]) for p, f in zip(tree.poses.numpy().tolist(), tree.f.numpy()) if tuple(p) in again]
+        assert len(pairs) > 0.9 * tree.num_nodes
+        saved_f, loaded_f = (np.array(x) for x in zip(*pairs))
+        np.testing.assert_allclose(loaded_f, saved_f, atol=1e-5, err_msg=path.name)
 
 def test_empty_edge_buffers_are_omitted(saved, tmp_path):
     """An exporter without edge states (PUSHT_SKIP_EDGES) writes zero-length edge, control and time buffers; they
@@ -273,3 +279,59 @@ def test_empty_edge_buffers_are_omitted(saved, tmp_path):
              intermediate_times=np.zeros((n, 0), np.float32))
     ok, warm = _search(300, empty)
     assert ok and warm.num_nodes > n
+
+
+def test_bi_backward_goal_check_validates_start_to_vertex(simple, tmp_path):
+    """A backward vertex in the start's goal region is accepted when the leg from the start to it is valid (the
+    solver's pairs are forward node, backward node), not when the vertex happens to see the goal. A two-vertex
+    backward tree (the goal, and a vertex next to the start) is goal-tested by the post-search pass (no expansion,
+    so no meet can find it first). The check interpolates (the yaml's 0 points accept any connection); the line from
+    the vertex to the goal crosses obstacles, the leg from the start does not."""
+    tree = tmp_path / "backward.npz"
+    np.savez(tree, poses=np.array([[475.0, 463.0], [50.0, 150.0]], np.float32), parents=np.array([-1, 0]),
+             g=np.array([0.0, 10.0], np.float32), status=np.array([EXPANDED, 2], np.int8),
+             time_direction=np.array([-1, -1], np.int32))
+    meet = {"solver": "geometric", "num_interpolation_points": 50, "num_perturbations": 0, "perturbation_scale": 1.0}
+    assert simple([475.0, 463.0], 0, True, None, tree, near_meet_config=meet)[0]
+
+
+def test_a_resaved_warm_start_keeps_held_controls(saved, tmp_path):
+    """Warm-started from a farm file (held controls, no edge states), saved again, and warm-started again: the second
+    tree still holds the loaded vertices' controls, so the returned path is still whole."""
+    path, _ = saved
+    z = dict(np.load(path))
+    farm = tmp_path / "farm.npz"
+    np.savez(farm, poses=z["poses"], parents=z["parents"], g=z["g"], status=z["status"], has_edge=z["has_edge"],
+             expand_index=z["expand_index"], edge_controls=z["edge_controls"][:, 0, :])
+    s, g = _start_goal(1)
+    first = create_planner(_cfg(expansions=300), bidirectional=False)
+    assert first.search(s.clone(), g.clone(), WORLD, 300, 40, False, warmstart=str(farm))
+    again = tmp_path / "again.npz"
+    save_search_tree(first.get_search_tree(), str(again))  # before a path is returned: that replays edges into nodes
+    whole, _ = first.get_best_path_with_controls()
+    second = create_planner(_cfg(expansions=1), bidirectional=False)
+    assert second.search(s.clone(), g.clone(), WORLD, 1, 40, False, warmstart=str(again))
+    path2, _ = second.get_best_path_with_controls()
+    assert path2.shape == whole.shape
+
+
+def test_a_generic_rollout_tree_loads():
+    """generic learns its rollout length from the callback (the config's timesteps is a hint), so its own saved tree,
+    with 4-sample edges, loads into a fresh planner."""
+    import tempfile
+
+    sys.path.insert(0, str(REPO / "tests" / "unit"))
+    import generic_problems as gp
+
+    cfg = gp.make_configs("generic", gp.callbacks(dynamics=gp.dynamics_rollout), max_expansions=200)
+    planner = create_planner(cfg, bidirectional=False)
+    gp.run_search(planner, cfg, goal=gp.GOAL)
+    tree = planner.get_search_tree()
+    assert tree.edges.shape[1] == gp.ROLLOUT_T != cfg["experiment_info_default"]["node_info"]["timesteps"]
+    with tempfile.TemporaryDirectory() as d:
+        path = f"{d}/generic.npz"
+        save_search_tree(tree, path)
+        fresh = create_planner(cfg, bidirectional=False)
+        info = cfg["experiment_info_default"]
+        fresh.search(gp.START.clone(), gp.GOAL.clone(), torch.zeros(1), 1, info["hysteresis"], True, warmstart=path)
+        assert fresh.get_search_tree().num_nodes >= tree.num_nodes
