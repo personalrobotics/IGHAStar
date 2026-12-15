@@ -1010,6 +1010,7 @@ struct WarmTree {
   std::vector<float> poses, g, edges, controls, times, clock;
   std::vector<int64_t> parents;
   std::vector<int8_t> status;  // SearchTree::Status; empty: every vertex is treated as unexpanded
+  std::vector<int32_t> expand_index;  // >= 0: expanded (a Solution vertex was goal-tested, maybe not expanded)
   std::vector<uint8_t> has_edge, has_times;
   std::vector<int32_t> time_direction;
 };
@@ -1039,18 +1040,21 @@ WarmTree read_warmstart_tree(const std::string &path, int timesteps) {
     out.assign(a.data(), a.data() + t.n);
   };
   bytes("status", t.status);
+  bytes("expand_index", t.expand_index);
   bytes("has_edge", t.has_edge);
   bytes("time_direction", t.time_direction);
   bytes("time", t.clock);
-  if (has("edges") || has("edge_controls")) {
+  // An exporter with no edge states (e.g. PUSHT_SKIP_EDGES) writes zero-length buffers: treat them as absent.
+  auto present = [&](const char *k) { return has(k) && arr(k).attr("size").cast<int64_t>() > 0; };
+  if (present("edges") || present("edge_controls")) {
     t.steps = timesteps;
-    if (has("edges")) {
+    if (present("edges")) {
       auto e = arr("edges").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
       if (e.ndim() != 3 || e.shape(0) != t.n || e.shape(1) != timesteps || e.shape(2) != n_dims)
         throw std::invalid_argument("warmstart tree: edges must have shape [N, timesteps, n_dims]");
       t.edges.assign(e.data(), e.data() + e.size());
     }
-    if (has("edge_controls")) {
+    if (present("edge_controls")) {
       auto c = arr("edge_controls").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
       if (c.ndim() == 3 && c.shape(0) == t.n && c.shape(1) == timesteps && c.shape(2) == n_cont) {
         t.controls.assign(c.data(), c.data() + c.size());
@@ -1064,7 +1068,7 @@ WarmTree read_warmstart_tree(const std::string &path, int timesteps) {
         throw std::invalid_argument("warmstart tree: edge_controls must be [N, timesteps, n_cont] or [N, n_cont]");
       }
     }
-    if (has("intermediate_times") && has("has_times")) {
+    if (present("intermediate_times") && has("has_times")) {
       auto it = arr("intermediate_times").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
       if (it.ndim() != 2 || it.shape(0) != t.n || it.shape(1) != timesteps)
         throw std::invalid_argument("warmstart tree: intermediate_times must have shape [N, timesteps]");
@@ -1117,8 +1121,10 @@ bool load_warmstart_tree(const WarmTree &t, Environment *env, const std::shared_
       diff += " " + std::to_string(t.poses[root * n_dims + d]) + "/" + std::to_string(start_node->pose[d]);
     throw std::invalid_argument("warmstart tree: its root is not this search's start (root/start:" + diff + ")");
   }
-  auto expanded = [&](int64_t i) {
-    return !t.status.empty() && (t.status[i] == SearchTree::Expanded || t.status[i] == SearchTree::Solution);
+  auto expanded = [&](int64_t i) {  // Solution alone means goal-tested: the search stops before Succ there
+    if (!t.expand_index.empty())
+      return t.expand_index[i] >= 0;
+    return !t.status.empty() && t.status[i] == SearchTree::Expanded;
   };
   igha::unordered_set<size_t> placed;
   placed.insert(start_node->hash);
@@ -1151,7 +1157,11 @@ bool load_warmstart_tree(const WarmTree &t, Environment *env, const std::shared_
     auto v = rebuild_vertex(t.poses.data() + i * n_dims, t.g[i], 0.f, td, inter, ctrl,
                             t.parents[i] >= 0 ? node[t.parents[i]] : nullptr, env, t.steps, times,
                             t.clock.empty() ? 0.f : t.clock[i], !t.clock.empty());
+#ifdef IGHASTAR_WARMSTART_H  // an environment whose h depends on node flags the loader restored (pusht_multi clearing)
+    v->f = v->g + IGHASTAR_WARMSTART_H(env, *v, *goal_node);
+#else
     v->f = v->g + env->heuristic(v->pose, goal_node->pose);
+#endif
     v->f_ada = v->f;
     v->discover_index = 0;
     v->expand_index = expanded(i) ? 0 : -1;  // 0: expanded before this search (the library's reused vertices too)

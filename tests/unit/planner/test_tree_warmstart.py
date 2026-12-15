@@ -8,7 +8,9 @@
 4. The Push-T farms' files (one held control per edge, no edge states) load too.
 5. A tree grown from another start is refused.
 6. Bi-IGHA* takes the same warmstart for its forward search, and warmstart_backward (a tree rooted at the goal)
-   for its backward search; its post-search pass goal-tests vertices generated but not popped, as IGHA*'s does.
+   for its backward search; its post-search pass goal-tests vertices queued but not popped, as IGHA*'s does.
+7. A Solution vertex (goal-tested, not expanded) stays open; a farm file returns the whole path (edges replayed);
+   the clearing objective's f is restored with the Ts each vertex remembers clearing.
 """
 import math
 import pathlib
@@ -155,7 +157,9 @@ def test_bi_ighastar_post_search_pass(simple, tmp_path):
     assert ok
     path = tmp_path / "tree.npz"
     save_search_tree(uni.get_search_tree(), str(path))
-    assert simple(goal, 1, True, path)[0]
+    ok, bi = simple(goal, 1, True, path)
+    assert ok
+    assert bi.get_profiler_info()[9][-1] == pytest.approx(bi.get_best_cost())  # the curve ends at the found cost
 
 
 def test_bi_ighastar_warmstarts_its_backward_search(simple, tmp_path):
@@ -171,6 +175,8 @@ def test_bi_ighastar_warmstarts_its_backward_search(simple, tmp_path):
     save_search_tree(trees["backward"], str(bwd))
     ok, warm = simple(goal, 1, True, fwd, bwd)
     assert ok
+    back = warm.get_search_tree()["backward"].hash.numpy()
+    assert len(np.unique(back)) == len(back), "a loaded goal sample was queued again"
     assert warm.get_profiler_info()[9][-1] == pytest.approx(cold.get_profiler_info()[9][-1], rel=1e-6)
     assert not simple(goal, 8, True, fwd)[0] and not simple(goal, 8, True, None, bwd)[0]
     saved, again = trees["backward"], warm.get_search_tree()["backward"]
@@ -188,3 +194,82 @@ def test_a_backward_tree_from_another_goal_is_refused(simple, tmp_path):
     save_search_tree(cold.get_search_tree()["backward"], str(path))
     with pytest.raises(ValueError, match="no root is this search's start"):
         simple([400.0, 463.0], 10, True, None, path)
+
+
+def test_a_solution_vertex_stays_open_for_a_new_goal(tmp_path):
+    """A Solution vertex was goal-tested, not expanded (the search stops before Succ): loaded toward a new goal, it is
+    not closed, so its successors can still be generated."""
+    ok, tree = _search(600)
+    assert ok
+    path = tmp_path / "solved.npz"
+    save_search_tree(tree, str(path))
+    status_only = tmp_path / "status_only.npz"  # no expand_index, as the farms' files: the status decides
+    np.savez(status_only, **{k: v for k, v in np.load(path).items() if k != "expand_index"})
+    terminal = tree.poses.numpy()[int(tree.best_index)]
+    start, goal = _start_goal(1)
+    other = goal.clone()
+    other[2:4] += torch.tensor([-60.0, 40.0])
+    for f in (path, status_only):
+        _, warm = _search(1, f, goal=other)
+        at = np.flatnonzero((warm.poses.numpy() == terminal).all(1))
+        assert len(at) == 1 and int(warm.status.numpy()[at[0]]) != EXPANDED, f.name
+
+
+def test_a_farm_file_returns_the_whole_path(saved, tmp_path):
+    """A farm file has no edge states; the returned path replays them (IGHASTAR_REPLAY_EDGE), so it is the path the
+    full file gives, start to goal."""
+    path, _ = saved
+    z = dict(np.load(path))
+    farm = tmp_path / "farm.npz"
+    np.savez(farm, poses=z["poses"], parents=z["parents"], g=z["g"], status=z["status"], has_edge=z["has_edge"],
+             expand_index=z["expand_index"], edge_controls=z["edge_controls"][:, 0, :])
+    results = []
+    for f in (path, farm):
+        s, g = _start_goal(1)
+        planner = create_planner(_cfg(expansions=300), bidirectional=False)
+        assert planner.search(s.clone(), g.clone(), WORLD, 300, 40, False, warmstart=str(f))
+        results.append(planner.get_best_path_with_controls())
+    for full, replayed in zip(*results):  # same length; values to float rounding
+        assert replayed.shape == full.shape
+        np.testing.assert_allclose(replayed.numpy(), full.numpy(), atol=1e-5)
+
+
+def test_clearing_objective_f_is_restored(tmp_path):
+    """The clearing objective's h counts the Ts a vertex remembers clearing (restored with it), as the search's
+    make_neighbor does: loaded toward the same goal, every vertex has the f the search saved."""
+    import copy
+
+    import yaml
+
+    cfg = yaml.safe_load(open(REPO / "examples" / "standalone" / "Configs" / "pusht_multi_2T1O_clear.yml"))
+    cfg["experiment_info_default"].update(max_expansions=3000, hysteresis=40, save_search_tree=True)
+    start = torch.zeros(16)
+    start[0:2] = torch.tensor([300.0, 250.0])
+    start[2:5] = torch.tensor([440.0, 250.0, 1.57])
+    start[5:8] = torch.tensor([200.0, 120.0, 0.0])
+    planner = create_planner(copy.deepcopy(cfg), bidirectional=False)
+    planner.search(start.clone(), start.clone(), WORLD, 3000, 40, True)
+    tree = planner.get_search_tree()
+    path = tmp_path / "clear.npz"
+    save_search_tree(tree, str(path))
+    warm = create_planner(copy.deepcopy(cfg), bidirectional=False)
+    warm.search(start.clone(), start.clone(), WORLD, 1, 40, True, warmstart=str(path))
+    again = {tuple(p): f for p, f in zip(warm.get_search_tree().poses.numpy().tolist(), warm.get_search_tree().f.numpy())}
+    pairs = [(f, again[tuple(p)]) for p, f in zip(tree.poses.numpy().tolist(), tree.f.numpy()) if tuple(p) in again]
+    assert len(pairs) > 0.9 * tree.num_nodes
+    saved_f, loaded_f = (np.array(x) for x in zip(*pairs))
+    np.testing.assert_allclose(loaded_f, saved_f, atol=1e-5)
+
+
+def test_empty_edge_buffers_are_omitted(saved, tmp_path):
+    """An exporter without edge states (PUSHT_SKIP_EDGES) writes zero-length edge, control and time buffers; they
+    load as absent."""
+    path, _ = saved
+    z = dict(np.load(path))
+    n = len(z["g"])
+    empty = tmp_path / "empty_edges.npz"
+    np.savez(empty, **{k: v for k, v in z.items() if k not in ("edges", "edge_controls", "intermediate_times")},
+             edges=np.zeros((n, 0, z["poses"].shape[1]), np.float32), edge_controls=np.zeros((n, 0, 2), np.float32),
+             intermediate_times=np.zeros((n, 0), np.float32))
+    ok, warm = _search(300, empty)
+    assert ok and warm.num_nodes > n

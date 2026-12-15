@@ -1351,23 +1351,33 @@ public:
     return out;
   }
 
+  // A warm-started path can hold loaded vertices saved without edge states (a farm file): rebuild them here, for the
+  // returned path only (IGHASTAR_REPLAY_EDGE). Otherwise this returns the path as it is.
+  const std::vector<std::shared_ptr<Node>> &with_edges(const std::vector<std::shared_ptr<Node>> &path) {
+#ifdef IGHASTAR_REPLAY_EDGE
+    for (const auto &node : path)
+      IGHASTAR_REPLAY_EDGE(env, *node);
+#endif
+    return path;
+  }
+
   std::vector<torch::Tensor> get_path_list() {
     std::vector<torch::Tensor> path_list;
     for (int i = 0; i < best_path_list.size(); i++) {
       auto path_tensor =
-          env->convert_node_list_to_path_tensor(best_path_list[i]);
+          env->convert_node_list_to_path_tensor(with_edges(best_path_list[i]));
       path_list.push_back(path_tensor);
     }
     return path_list;
   }
   // get only the best path:
   torch::Tensor get_best_path() {
-    auto path_tensor = env->convert_node_list_to_path_tensor(best_path);
+    auto path_tensor = env->convert_node_list_to_path_tensor(with_edges(best_path));
     return path_tensor;
   }
 
   std::tuple<torch::Tensor, torch::Tensor> get_best_path_with_controls() {
-    return {env->convert_node_list_to_path_tensor(best_path),
+    return {env->convert_node_list_to_path_tensor(with_edges(best_path)),
             env->convert_node_list_to_controls_tensor(best_path)};
   }
 
@@ -1681,7 +1691,9 @@ public:
 
     // Add valid sampled states to backward search
     for (std::shared_ptr<Node> sampled_node : sampled_nodes) {
-      if (backward_search->Q_v_hash.count(sampled_node->hash) > 0) {
+      if (backward_search->Q_v_hash.count(sampled_node->hash) > 0 ||
+          backward_search->Seen_hash.count(sampled_node->hash) > 0 || // a loaded backward tree's goal samples
+          backward_search->inactive_Q_v_hash.count(sampled_node->hash) > 0) {
         continue; // Skip duplicate
       }
       if (sampled_node->g <
@@ -2317,22 +2329,16 @@ public:
   }
 
   // IGHAStar::search_and_check's post-search pass, for one direction once both threads have joined: goal-test the
-  // vertices generated but not popped (queued, inactive, and preemptively expanded children never queued), cheapest
-  // first while below the best cost, as the worker does (the backward search with its 2pBVP check). A child that was
-  // never queued was never checked for a meet either, so it is here. The queues are left as they are.
-  void post_search_pass(IGHAStar *search, IGHAStar *other, const std::shared_ptr<Node> &start_node,
-                        const std::shared_ptr<Node> &goal_node, const std::shared_ptr<Node> &other_start,
-                        bool is_forward, std::ostream &log) {
-    std::vector<std::pair<std::shared_ptr<Node>, bool>> open;  // (vertex, never queued)
-    for (const auto &v : tree_utils::heap_container(search->Q_v)) open.push_back({v, false});
-    for (const auto &v : search->inactive_Q_v) open.push_back({v, false});
-    for (const auto &p : search->preexpanded_nodes)
-      for (const auto &c : p->cached_succ)
-        if (!search->Seen_hash.count(c->hash) && !search->Q_v_hash.count(c->hash) &&
-            !search->inactive_Q_v_hash.count(c->hash))
-          open.push_back({c, true});
-    std::sort(open.begin(), open.end(), [](const auto &a, const auto &b) { return a.first->f < b.first->f; });
-    for (const auto &[v, fresh] : open) {
+  // vertices queued but not popped (active and inactive), cheapest first while below the best cost, as the worker
+  // does (the backward search with its 2pBVP check). Preemptively cached children are not in the search until their
+  // parent is expanded, so they are left out. The queues are left as they are.
+  void post_search_pass(IGHAStar *search, const std::shared_ptr<Node> &start_node,
+                        const std::shared_ptr<Node> &goal_node, bool is_forward) {
+    std::vector<std::shared_ptr<Node>> open(tree_utils::heap_container(search->Q_v).begin(),
+                                            tree_utils::heap_container(search->Q_v).end());
+    open.insert(open.end(), search->inactive_Q_v.begin(), search->inactive_Q_v.end());
+    std::sort(open.begin(), open.end(), [](const auto &a, const auto &b) { return a->f < b->f; });
+    for (const auto &v : open) {
       if (v->f >= shared_Omega.load())
         break;
       bool goal = search->env->reached_goal_region(v, goal_node);
@@ -2348,11 +2354,6 @@ public:
         if (!is_forward)
           std::reverse(path.begin(), path.end());
         publish_better_path(v->f, path);
-      }
-      if (fresh) {
-        auto [found, cost, path] = NearMeet(search, other, v, start_node, other_start, is_forward, log);
-        if (found)
-          publish_better_path(cost, path);
       }
     }
   }
@@ -2535,9 +2536,9 @@ public:
       std::rethrow_exception(error);
     }
 
-    post_search_pass(forward_search, backward_search, forward_start, forward_goal, backward_start, true, forward_log);
-    post_search_pass(backward_search, forward_search, backward_start, backward_goal, forward_start, false,
-                     backward_log);
+    post_search_pass(forward_search, forward_start, forward_goal, true);
+    post_search_pass(backward_search, backward_start, backward_goal, false);
+    cost_exp_list.push_back(shared_Omega.load()); // the curve ends at the cost the passes may have improved
 
     // Close log files
     forward_log.close();
@@ -2609,7 +2610,7 @@ public:
                 << std::endl;
     }
     auto path = forward_search->env->convert_node_list_to_path_tensor(
-        best_path_list[best_path_list.size() - 1]);
+        forward_search->with_edges(best_path_list[best_path_list.size() - 1]));
     // print the path:
     if (debug) {
       std::cout << "path: " << std::endl;
@@ -2635,7 +2636,7 @@ public:
                            torch::TensorOptions().dtype(torch::kFloat32))};
     }
     auto &path_nodes = best_path_list[best_path_list.size() - 1];
-    return {forward_search->env->convert_node_list_to_path_tensor(path_nodes),
+    return {forward_search->env->convert_node_list_to_path_tensor(forward_search->with_edges(path_nodes)),
             forward_search->env->convert_node_list_to_controls_tensor(
                 path_nodes)};
   }
@@ -2644,7 +2645,7 @@ public:
     std::vector<torch::Tensor> path_list;
     for (auto &path : best_path_list) {
       path_list.push_back(
-          forward_search->env->convert_node_list_to_path_tensor(path));
+          forward_search->env->convert_node_list_to_path_tensor(forward_search->with_edges(path)));
     }
     return path_list;
   }

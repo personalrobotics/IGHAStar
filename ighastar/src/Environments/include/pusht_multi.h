@@ -441,6 +441,26 @@ public:
     return true;
   }
 
+  // Tree warmstart only (tree_utils::load_warmstart_tree, IGHASTAR_WARMSTART_H): a loaded vertex's h, as
+  // make_neighbor computes it: the clearing objective counts the Ts the vertex remembers clearing (node.cleared,
+  // restored by IGHASTAR_RESTORE_NODE), not only those in the exit now.
+  float warmstart_h(const Node &node, const Node &goal) const {
+    return rearrange ? h_rearrange(node.pose, goal.pose) : h_cleared(node.pose, node.cleared);
+  }
+
+  // Tree warmstart only (IGHASTAR_REPLAY_EDGE, when a path is returned): a loaded vertex saved without its edge
+  // states (the farms' files keep only the held target) gets them back by stepping its parent with that target, as
+  // Succ made the edge. Forward edges only (pusht_multi has no backward dynamics).
+  void replay_edge(Node &node) const {
+    if (!node.parent || node.intermediate_poses || !node.intermediate_controls || node.time_direction < 0)
+      return;
+    float out[n_dims], pen = 0.f, force = 0.f;
+    node.intermediate_poses = new float[timesteps * n_dims];
+    pusht_multi_physics::step_from_snapshot(node.parent->pose, node.intermediate_controls, out, n_substeps,
+                                            node.intermediate_poses, max_agent_vel, max_agent_force, &pen, &force,
+                                            walls_, n_walls_, close_right);
+  }
+
   void stamp_cleared(Node &node, const Node *parent,
                      const float *intermediates) const {
     for (int i = 0; i < kNumTees; i++) {
@@ -943,6 +963,8 @@ public:
 
 #define IGHASTAR_RESTORE_NODE(env, node) \
   (env)->stamp_cleared((node), (node).parent.get(), (node).intermediate_poses)
+#define IGHASTAR_WARMSTART_H(env, node, goal) (env)->warmstart_h((node), (goal))
+#define IGHASTAR_REPLAY_EDGE(env, node) (env)->replay_edge(node)
 #define IGHASTAR_STAMP_WORLD(env, dest) (env)->copy_active_world(dest)
 
 // Open-loop Chipmunk step. target is one xy per agent.
