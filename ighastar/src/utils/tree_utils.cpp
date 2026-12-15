@@ -18,6 +18,10 @@
 
 namespace tree_utils {
 
+// shortcut: preemptively expanded vertices are exported as open, and their cached children (cached_succ) not at all;
+// IGHA*'s post-search pass can end the best path at such a child, which the export then lacks, and a warm start
+// re-expands those parents. Preemption is for real-time inference; the farms have not used it. Export cached children
+// (with their own status) and their parents as expanded if trees from preemptive searches are ever saved or labelled.
 std::shared_ptr<SearchTree> export_search_tree(
     const igha::unordered_set<std::shared_ptr<Node>> &Seen, const OpenQueue &Q_v,
     const igha::unordered_set<std::shared_ptr<Node>> &inactive_Q_v,

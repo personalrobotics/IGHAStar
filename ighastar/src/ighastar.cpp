@@ -1416,7 +1416,18 @@ public:
   int get_first_goal_level() const { return first_goal_level; }
 
   // Flat snapshot of the containers still alive after search().
+  // export_search_tree's shortcut: preemptive caches are not exported. Say so once when there are some.
+  void warn_unexported_caches() const {
+    static bool warned = false;
+    if (warned || !preemptive_enabled || preexpanded_nodes.empty())
+      return;
+    warned = true;
+    std::cerr << "[ighastar] get_search_tree: preemptively expanded vertices are exported as open and their cached "
+                 "children are left out (export_search_tree)\n";
+  }
+
   std::shared_ptr<tree_utils::SearchTree> get_search_tree() {
+    warn_unexported_caches();
     return tree_utils::export_search_tree(
         Seen, Q_v, inactive_Q_v, pruned, best_path_list, best_path, Omega,
         env->timesteps, expansion_counter, expansion_limit, SUCCESS);
@@ -2674,6 +2685,8 @@ public:
   // Forward and backward trees. Solution vertices come from this search's paths,
   // because each direction's own best_path stays empty.
   py::dict get_search_tree() {
+    forward_search->warn_unexported_caches();
+    backward_search->warn_unexported_caches();
     std::unordered_set<const Node *> forward_ids, backward_ids;
     auto collect = [](IGHAStar *search, std::unordered_set<const Node *> &ids) {
       for (const auto &node : search->Seen)
