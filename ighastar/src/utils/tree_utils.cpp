@@ -1090,6 +1090,10 @@ WarmTree read_warmstart_tree(const std::string &path, int timesteps) {
 // vertices). Expanded vertices go to `seen` unless they are in the goal region, so the search goal-tests them; the
 // rest (open, inactive, pruned) go to `frontier`. A vertex whose hash is already placed is skipped. Returns whether
 // the start itself goes to `seen`.
+// shortcut: an expanded vertex stays closed toward a new goal, but an environment's successors can depend on the goal
+// (pusht_multi's select_tee builds the actions around the first T not at its goal), so a closed vertex can lack
+// successors the new search would generate. Exact toward the tree's own goal; reopen vertices whose successor set
+// would change (an environment hook at load) if warm starts toward new goals need completeness.
 bool load_warmstart_tree(const WarmTree &t, Environment *env, const std::shared_ptr<Node> &start_node,
                          const std::shared_ptr<Node> &goal_node, std::vector<std::shared_ptr<Node>> &seen,
                          std::vector<std::shared_ptr<Node>> &frontier, bool extra_roots = false) {

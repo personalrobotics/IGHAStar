@@ -218,7 +218,9 @@ planner.search(start, new_goal, world, 300, hysteresis, False, warmstart="tree.n
 ```
 
 The saved vertices get f toward the new goal. Expanded vertices stay expanded, except those in the goal region, which
-are goal-tested. The rest, with the start, are activated at level 0, as at a level change. This bootstraps a search
+are goal-tested. An environment whose successors depend on the goal (Push-T's multi-T actions are built around a T
+not at its goal) can, toward a new goal, miss successors at those closed vertices; toward the tree's own goal
+nothing is missed. The rest, with the start, are activated at level 0, as at a level change. This bootstraps a search
 rather than resuming one: the earlier levels and best cost are not kept. The tree's root must be the start (it is
 refused otherwise). A file may also hold one control per vertex, held for the edge, and no edge states, as the Push-T
 farms save. Bi-IGHA* takes the same `warmstart` for its forward search (a tree rooted at the start) and
