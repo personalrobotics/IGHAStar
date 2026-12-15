@@ -18,24 +18,25 @@
 
 namespace tree_utils {
 
-// A node's flags (NodeCleared: pusht_multi's cleared Ts) as bits, for the export and the warm-start loader. Other
-// environments' nodes have none (NodeCleared<0>).
-template <int NF> struct FlagBits {
-  static uint8_t get(const NodeCleared<NF> &n) {
-    uint8_t b = 0;
-    for (int k = 0; k < NF && k < 8; ++k) b |= static_cast<uint8_t>(n.cleared[k]) << k;
-    return b;
+// A node's flags (NodeCleared: pusht_multi's cleared Ts, one per T), for the export and the warm-start loader.
+// Other environments' nodes have none (NodeCleared<0>).
+template <class N> struct NFlagsOf;
+template <int NF> struct NFlagsOf<NodeT<NF>> { static constexpr int value = NF; };
+template <int NF> struct Flags {
+  static void get(const NodeCleared<NF> &n, uint8_t *out) {
+    for (int k = 0; k < NF; ++k) out[k] = n.cleared[k];
   }
-  static void put(NodeCleared<NF> &n, uint8_t b) {
-    for (int k = 0; k < NF && k < 8; ++k) n.cleared[k] = n.cleared[k] || ((b >> k) & 1);
+  static void add(NodeCleared<NF> &n, const uint8_t *in) {
+    for (int k = 0; k < NF; ++k) n.cleared[k] = n.cleared[k] || in[k];
   }
 };
-template <> struct FlagBits<0> {
-  static uint8_t get(const NodeCleared<0> &) { return 0; }
-  static void put(NodeCleared<0> &, uint8_t) {}
+template <> struct Flags<0> {
+  static void get(const NodeCleared<0> &, uint8_t *) {}
+  static void add(NodeCleared<0> &, const uint8_t *) {}
 };
-template <int NF> uint8_t flag_bits(const NodeT<NF> &n) { return FlagBits<NF>::get(n); }
-template <int NF> void add_flag_bits(NodeT<NF> &n, uint8_t b) { FlagBits<NF>::put(n, b); }
+template <int NF> void get_flags(const NodeT<NF> &n, uint8_t *out) { Flags<NF>::get(n, out); }
+template <int NF> void add_flags(NodeT<NF> &n, const uint8_t *in) { Flags<NF>::add(n, in); }
+constexpr int kNodeFlags = NFlagsOf<Node>::value;
 
 // shortcut: preemptively expanded vertices are exported as open, and their cached children (cached_succ) not at all;
 // IGHA*'s post-search pass can end the best path at such a child, which the export then lacks, and a warm start
@@ -112,7 +113,8 @@ std::shared_ptr<SearchTree> export_search_tree(
   tree->has_edge.assign(N, 0);
   tree->has_times.assign(N, 0);
   tree->has_controls.assign(N, 0);
-  tree->cleared.assign(N, 0);
+  tree->n_flags = kNodeFlags;
+  tree->cleared.assign(static_cast<size_t>(N) * kNodeFlags, 0);
   const size_t edge_n = static_cast<size_t>(N) * T;
   tree->edges.assign(edge_n * n_dims, 0.f);
   tree->edge_controls.assign(edge_n * n_cont, 0.f);
@@ -151,7 +153,7 @@ std::shared_ptr<SearchTree> export_search_tree(
                 tree->edge_controls.begin() + row * n_cont);
       tree->has_controls[i] = 1;
     }
-    tree->cleared[i] = flag_bits(node);
+    get_flags(node, tree->cleared.data() + static_cast<size_t>(i) * kNodeFlags);
     if (node.intermediate_times && T > 0) {
       for (int t = 0; t < T; t++) {
         const int src = backward ? T - 1 - t : t;
@@ -1070,7 +1072,13 @@ WarmTree read_warmstart_tree(const std::string &path, int timesteps) {
   bytes("expand_index", t.expand_index);
   bytes("has_edge", t.has_edge);
   bytes("has_controls", t.has_controls);
-  bytes("cleared", t.cleared);
+  if (has("cleared")) {
+    auto c = arr("cleared").cast<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>();
+    if (c.ndim() != 2 || c.shape(0) != t.n || c.shape(1) != kNodeFlags)
+      throw std::invalid_argument("warmstart tree: cleared must have shape [N, " + std::to_string(kNodeFlags) +
+                                  "] (one flag per T of this environment)");
+    t.cleared.assign(c.data(), c.data() + c.size());
+  }
   bytes("time_direction", t.time_direction);
   bytes("time", t.clock);
   // An exporter with no edge states (e.g. PUSHT_SKIP_EDGES) writes zero-length buffers: treat them as absent.
@@ -1203,7 +1211,7 @@ bool load_warmstart_tree(const WarmTree &t, Environment *env, const std::shared_
                             t.parents[i] >= 0 ? node[t.parents[i]] : nullptr, env, t.steps, times,
                             t.clock.empty() ? 0.f : t.clock[i], !t.clock.empty());
     if (!t.cleared.empty())  // saved node flags: a T cleared mid-edge, which an edge-less file cannot replay; before f
-      add_flag_bits(*v, t.cleared[i]);
+      add_flags(*v, t.cleared.data() + static_cast<size_t>(i) * kNodeFlags);
 #ifdef IGHASTAR_WARMSTART_H  // an environment whose h depends on node flags the loader restored (pusht_multi clearing)
     v->f = v->g + IGHASTAR_WARMSTART_H(env, *v, *goal_node);
 #else
@@ -1268,7 +1276,7 @@ void bind_search_tree(py::module_ &m) {
         return to_tensor(t.has_controls, {t.num_nodes}, torch::kUInt8);
       })
       .def_property_readonly("cleared", [to_tensor](const SearchTree &t) {
-        return to_tensor(t.cleared, {t.num_nodes}, torch::kUInt8);
+        return to_tensor(t.cleared, {t.num_nodes, t.n_flags}, torch::kUInt8);
       })
       .def_property_readonly("status", [to_tensor](const SearchTree &t) {
         return to_tensor(t.status, {t.num_nodes}, torch::kInt8);

@@ -57,7 +57,8 @@ struct SearchTree {
   std::vector<int8_t> status;
   std::vector<uint8_t> has_edge, has_times;
   std::vector<uint8_t> has_controls;  // edge controls stored (also without edge states: a warm start's loaded vertices)
-  std::vector<uint8_t> cleared;       // the node flags as bits (pusht_multi: the Ts a vertex has cleared); 0 elsewhere
+  std::vector<uint8_t> cleared;       // [num_nodes, n_flags] node flags (pusht_multi: the Ts a vertex has cleared)
+  int n_flags = 0;
   std::vector<float> edges, edge_controls, intermediate_times;
   float best_cost = 1e5f;
   int64_t best_index = -1;

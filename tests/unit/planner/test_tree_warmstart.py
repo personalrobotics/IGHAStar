@@ -255,6 +255,7 @@ def test_clearing_objective_f_is_restored(tmp_path):
     full = tmp_path / "clear.npz"
     save_search_tree(tree, str(full))
     z = dict(np.load(full))
+    assert z["cleared"].shape == (tree.num_nodes, 2)  # one flag per T, however many Ts
     edgeless = tmp_path / "clear_edgeless.npz"
     np.savez(edgeless, **{k: v for k, v in z.items() if k not in ("edges", "intermediate_times", "has_times")})
     for path in (full, edgeless):
@@ -317,15 +318,16 @@ def test_a_resaved_warm_start_keeps_held_controls(saved, tmp_path):
 
 def test_a_generic_rollout_tree_loads():
     """generic learns its rollout length from the callback (the config's timesteps is a hint), so its own saved tree,
-    with 4-sample edges, loads into a fresh planner."""
+    with 4-sample edges, loads into a fresh planner, which adopts that length: a loaded solution returned with no
+    expansion is the original path, and saved again it keeps its 4-sample edges."""
     import tempfile
 
     sys.path.insert(0, str(REPO / "tests" / "unit"))
     import generic_problems as gp
 
-    cfg = gp.make_configs("generic", gp.callbacks(dynamics=gp.dynamics_rollout), max_expansions=200)
+    cfg = gp.make_configs("generic", gp.callbacks(dynamics=gp.dynamics_rollout), max_expansions=2000)
     planner = create_planner(cfg, bidirectional=False)
-    gp.run_search(planner, cfg, goal=gp.GOAL)
+    assert gp.run_search(planner, cfg, goal=gp.GOAL)
     tree = planner.get_search_tree()
     assert tree.edges.shape[1] == gp.ROLLOUT_T != cfg["experiment_info_default"]["node_info"]["timesteps"]
     with tempfile.TemporaryDirectory() as d:
@@ -333,5 +335,8 @@ def test_a_generic_rollout_tree_loads():
         save_search_tree(tree, path)
         fresh = create_planner(cfg, bidirectional=False)
         info = cfg["experiment_info_default"]
-        fresh.search(gp.START.clone(), gp.GOAL.clone(), torch.zeros(1), 1, info["hysteresis"], True, warmstart=path)
-        assert fresh.get_search_tree().num_nodes >= tree.num_nodes
+        assert fresh.search(gp.START.clone(), gp.GOAL.clone(), torch.zeros(1), 0, info["hysteresis"], True,
+                            warmstart=path)
+        np.testing.assert_allclose(fresh.get_best_path().numpy(), planner.get_best_path().numpy(), atol=1e-6)
+        again = fresh.get_search_tree()
+        assert again.num_nodes >= tree.num_nodes and again.edges.shape[1] == gp.ROLLOUT_T

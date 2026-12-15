@@ -463,6 +463,10 @@ public:
     G.push_back(g);
     if (warm == nullptr)
       return;
+#ifdef IGHASTAR_LIBRARY_TIMESTEPS_FROM_EXPORT  // generic: the rollout length make_successors would learn, before a
+    if (warm->steps > 0)                        // loaded path is returned or exported without an expansion
+      env->timesteps = warm->steps;
+#endif
     std::vector<std::shared_ptr<Node>> seen, frontier;
     const bool start_seen =
         tree_utils::load_warmstart_tree(*warm, env, start_node, goal_node, seen, frontier, extra_roots);
