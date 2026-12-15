@@ -445,7 +445,12 @@ public:
     start_node->expand_index = -1;
   }
 
-  void initialize(std::shared_ptr<Node> start_node) {
+  // `warm` (search(..., warmstart=path)): a saved tree bootstraps the search. Its expanded vertices go to Seen and
+  // the rest, with the start, to inactive_Q_v, each with f toward this goal (tree_utils::load_warmstart_tree); then
+  // G, V and the ranks are built and the vertices activated at level 0, as at a level change. This does not resume
+  // the earlier search (its levels, active flags and Omega are not kept); the same goal continues it in effect.
+  void initialize(std::shared_ptr<Node> start_node, std::shared_ptr<Node> goal_node = nullptr,
+                  const tree_utils::WarmTree *warm = nullptr, bool extra_roots = false) {
     start_node->discover_index = 0;
     start_node->expand_index = -1;
     Q_v.push(start_node);
@@ -456,6 +461,26 @@ public:
     igha::unordered_map<int, float> g;
     g[start_node->index[level]] = start_node->g;
     G.push_back(g);
+    if (warm == nullptr)
+      return;
+    std::vector<std::shared_ptr<Node>> seen, frontier;
+    const bool start_seen =
+        tree_utils::load_warmstart_tree(*warm, env, start_node, goal_node, seen, frontier, extra_roots);
+    Q_v = std::priority_queue<std::shared_ptr<Node>, std::vector<std::shared_ptr<Node>>, NodePtrCompare>();
+    Q_v_hash.clear();
+    (start_seen ? seen : frontier).push_back(start_node);
+    for (const auto &v : seen) {
+      Seen.insert(v);
+      Seen_hash.insert(v->hash);
+    }
+    for (const auto &v : frontier) {
+      v->active = false;
+      inactive_Q_v.insert(v);
+      inactive_Q_v_hash.insert(v->hash);
+    }
+    next_level = 0;
+    change_resolution_g_update();
+    Activate();
   }
 
   void GUpdate(std::shared_ptr<Node> v) {
@@ -946,7 +971,8 @@ public:
 
   // function to do hybrid A* search and return a path as a tensor I guess:
   void search(float *start, float *goal, int expansion_limit_,
-              int hysteresis_threshold_, bool ignore_goal_validity) {
+              int hysteresis_threshold_, bool ignore_goal_validity,
+              const tree_utils::WarmTree *warm = nullptr) {
     reset();
     auto setup_t0 = std::chrono::high_resolution_clock::now();
     expansion_limit = expansion_limit_;
@@ -983,7 +1009,7 @@ public:
     start_node->f = env->heuristic(start_node->pose, goal_node->pose);
     start_node->f_ada = start_node->f; // the start is alone in AdaQ_v: its f_ada orders nothing
 
-    initialize(start_node);
+    initialize(start_node, goal_node, warm);
     setup_time += us_since(setup_t0);
 
     // main search loop:
@@ -1167,14 +1193,18 @@ public:
                       int hysteresis_threshold,
                       bool ignore_goal_validity = false,
                       const py::object &progress = py::none(),
-                      double progress_every_s = 10.0) {
+                      double progress_every_s = 10.0,
+                      const std::optional<std::string> &warmstart = std::nullopt) {
+    std::optional<tree_utils::WarmTree> warm;
+    if (warmstart)
+      warm = tree_utils::read_warmstart_tree(*warmstart, env->timesteps);
     progress_timer.start(progress, progress_every_s);
     progress::Scope progress_scope{progress_timer};
     if (progress_timer.on())
       progress::warn_if_no_env_progress<Environment>();
     const bool ok = search_and_check(start_tensor, goal_tensor, world_tensor,
                                      expansion_limit, hysteresis_threshold,
-                                     ignore_goal_validity);
+                                     ignore_goal_validity, warm ? &*warm : nullptr);
     // After the post-search pass, so the last report matches what is returned.
     if (progress_timer.on())
       report_progress(true);
@@ -1184,14 +1214,15 @@ public:
   // search, then the post-search goal check.
   bool search_and_check(torch::Tensor start_tensor, torch::Tensor goal_tensor,
                         torch::Tensor world_tensor, int expansion_limit,
-                        int hysteresis_threshold, bool ignore_goal_validity) {
+                        int hysteresis_threshold, bool ignore_goal_validity,
+                        const tree_utils::WarmTree *warm = nullptr) {
     auto world_t0 = std::chrono::high_resolution_clock::now();
     env->set_world(world_tensor);
     float world_us = us_since(world_t0);
     auto start = start_tensor.contiguous().data_ptr<float>();
     auto goal = goal_tensor.contiguous().data_ptr<float>();
     search(start, goal, expansion_limit, hysteresis_threshold,
-           ignore_goal_validity);
+           ignore_goal_validity, warm);
     setup_time += world_us;
     if (debug) {
       std::cout << "Search finished" << expansion_counter << std::endl;
@@ -2254,8 +2285,85 @@ public:
     }
   }
 
+  // A warm-started side's loaded vertices go into its LCR table, as every generated vertex does, so the other side can
+  // meet them. Two warm-started sides were never checked against each other (only a generated vertex is checked), so
+  // each loaded backward vertex is checked against the forward table here.
+  void warmstart_meets(const tree_utils::WarmTree *warm, const tree_utils::WarmTree *warm_backward,
+                       const std::shared_ptr<Node> &forward_start, const std::shared_ptr<Node> &backward_start,
+                       std::ostream &log) {
+    auto loaded = [](IGHAStar *s, const std::shared_ptr<Node> &start) {
+      std::vector<std::shared_ptr<Node>> out;
+      for (const auto &v : s->Seen) out.push_back(v);
+      for (const auto &v : s->inactive_Q_v) out.push_back(v);
+      for (const auto &v : tree_utils::heap_container(s->Q_v)) out.push_back(v);
+      out.erase(std::remove(out.begin(), out.end(), start), out.end());
+      return out;
+    };
+    std::vector<std::shared_ptr<Node>> forward_loaded, backward_loaded;
+    if (warm) {
+      forward_loaded = loaded(forward_search, forward_start);
+      for (const auto &v : forward_loaded) update_LCR_table(true, v, v->LCR_index);
+    }
+    if (warm_backward) {
+      backward_loaded = loaded(backward_search, backward_start);
+      for (const auto &v : backward_loaded) update_LCR_table(false, v, v->LCR_index);
+    }
+    if (warm && warm_backward)
+      for (const auto &v : backward_loaded) {
+        auto [found, cost, path] = NearMeet(backward_search, forward_search, v, backward_start, forward_start, false, log);
+        if (found)
+          publish_better_path(cost, path);
+      }
+  }
+
+  // IGHAStar::search_and_check's post-search pass, for one direction once both threads have joined: goal-test the
+  // vertices generated but not popped (queued, inactive, and preemptively expanded children never queued), cheapest
+  // first while below the best cost, as the worker does (the backward search with its 2pBVP check). A child that was
+  // never queued was never checked for a meet either, so it is here. The queues are left as they are.
+  void post_search_pass(IGHAStar *search, IGHAStar *other, const std::shared_ptr<Node> &start_node,
+                        const std::shared_ptr<Node> &goal_node, const std::shared_ptr<Node> &other_start,
+                        bool is_forward, std::ostream &log) {
+    std::vector<std::pair<std::shared_ptr<Node>, bool>> open;  // (vertex, never queued)
+    for (const auto &v : tree_utils::heap_container(search->Q_v)) open.push_back({v, false});
+    for (const auto &v : search->inactive_Q_v) open.push_back({v, false});
+    for (const auto &p : search->preexpanded_nodes)
+      for (const auto &c : p->cached_succ)
+        if (!search->Seen_hash.count(c->hash) && !search->Q_v_hash.count(c->hash) &&
+            !search->inactive_Q_v_hash.count(c->hash))
+          open.push_back({c, true});
+    std::sort(open.begin(), open.end(), [](const auto &a, const auto &b) { return a.first->f < b.first->f; });
+    for (const auto &[v, fresh] : open) {
+      if (v->f >= shared_Omega.load())
+        break;
+      bool goal = search->env->reached_goal_region(v, goal_node);
+      if (goal && !is_forward) {
+        std::vector<bool> valid;
+        std::vector<std::vector<float>> trajectories;
+        search->env->solve_2pBVP({{v, start_node}}, valid, trajectories);
+        goal = !valid.empty() && valid[0];
+      }
+      if (goal) {
+        search->SUCCESS = true;
+        auto path = search->reconstruct_path(start_node, v);
+        if (!is_forward)
+          std::reverse(path.begin(), path.end());
+        publish_better_path(v->f, path);
+      }
+      if (fresh) {
+        auto [found, cost, path] = NearMeet(search, other, v, start_node, other_start, is_forward, log);
+        if (found)
+          publish_better_path(cost, path);
+      }
+    }
+  }
+
+  // `warm` (search(..., warmstart=path)) bootstraps the forward search, whose tree is rooted at the start, and
+  // `warm_backward` (warmstart_backward=path) the backward search, whose tree is rooted at the goal, each as in
+  // IGHAStar::initialize.
   void search(float *start, float *goal, int expansion_limit,
-              int hysteresis_threshold, bool ignore_goal_validity = false) {
+              int hysteresis_threshold, bool ignore_goal_validity = false,
+              const tree_utils::WarmTree *warm = nullptr,
+              const tree_utils::WarmTree *warm_backward = nullptr) {
     // measure time spent before starting search:
     const auto init_t0 = std::chrono::high_resolution_clock::now();
     // Reset state
@@ -2305,8 +2413,8 @@ public:
                                                         backward_goal->pose);
 
     // Initialize both searches
-    forward_search->initialize(forward_start);
-    backward_search->initialize(backward_start);
+    forward_search->initialize(forward_start, forward_goal, warm);
+    backward_search->initialize(backward_start, backward_goal, warm_backward, /*extra_roots=*/true);
     // Create log files for each search thread
     std::ofstream forward_log("forward.log", std::ios::out | std::ios::trunc);
     std::ofstream backward_log("backward.log", std::ios::out | std::ios::trunc);
@@ -2331,6 +2439,7 @@ public:
     // Initialize LCR_tables
     reset_LCR_table(forward_search, forward_start);
     reset_LCR_table(backward_search, backward_start);
+    warmstart_meets(warm, warm_backward, forward_start, backward_start, backward_log);
 
     // run naive if hysteresis_threshold is negative:
     if (hysteresis_threshold < 0) {
@@ -2426,6 +2535,10 @@ public:
       std::rethrow_exception(error);
     }
 
+    post_search_pass(forward_search, backward_search, forward_start, forward_goal, backward_start, true, forward_log);
+    post_search_pass(backward_search, forward_search, backward_start, backward_goal, forward_start, false,
+                     backward_log);
+
     // Close log files
     forward_log.close();
     backward_log.close();
@@ -2443,7 +2556,14 @@ public:
                       int hysteresis_threshold,
                       bool ignore_goal_validity = false,
                       const py::object &progress = py::none(),
-                      double progress_every_s = 10.0) {
+                      double progress_every_s = 10.0,
+                      const std::optional<std::string> &warmstart = std::nullopt,
+                      const std::optional<std::string> &warmstart_backward = std::nullopt) {
+    std::optional<tree_utils::WarmTree> warm, warm_backward;
+    if (warmstart)
+      warm = tree_utils::read_warmstart_tree(*warmstart, forward_search->env->timesteps);
+    if (warmstart_backward)
+      warm_backward = tree_utils::read_warmstart_tree(*warmstart_backward, backward_search->env->timesteps);
     progress_timer.start(progress, progress_every_s);
     progress::Scope progress_scope{progress_timer};
     if (progress_timer.on())
@@ -2457,13 +2577,8 @@ public:
     auto goal = goal_tensor.contiguous().data_ptr<float>();
 
     search(start, goal, expansion_limit, hysteresis_threshold,
-           ignore_goal_validity);
+           ignore_goal_validity, warm ? &*warm : nullptr, warm_backward ? &*warm_backward : nullptr);
     init_time += world_us;
-
-    // TODO: same post-search pass as IGHAStar::search_adapter. When the search
-    // stops, goal-check vertices that were generated but not popped (active,
-    // inactive, and preemptively expanded). A bidirectional pass also has to
-    // consider near-meet pairs that were found but not yet joined.
 
     if (progress_timer.on()) { // both threads have joined
       publish_counts(forward_search, true);
@@ -2676,7 +2791,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("start"), py::arg("goal"), py::arg("world"),
            py::arg("expansion_limit"), py::arg("hysteresis_threshold"),
            py::arg("ignore_goal_validity") = false,
-           py::arg("progress") = py::none(), py::arg("progress_every_s") = 10.0)
+           py::arg("progress") = py::none(), py::arg("progress_every_s") = 10.0,
+           py::arg("warmstart") = py::none())
       .def("check_validity_batched", &IGHAStar::check_validity_batched_adapter)
       .def("get_path_list", &IGHAStar::get_path_list)
       .def("get_best_path", &IGHAStar::get_best_path)
@@ -2736,7 +2852,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("start"), py::arg("goal"), py::arg("world"),
            py::arg("expansion_limit"), py::arg("hysteresis_threshold"),
            py::arg("ignore_goal_validity") = false,
-           py::arg("progress") = py::none(), py::arg("progress_every_s") = 10.0)
+           py::arg("progress") = py::none(), py::arg("progress_every_s") = 10.0,
+           py::arg("warmstart") = py::none(), py::arg("warmstart_backward") = py::none())
       .def("get_path_list", &BiIGHAStar::get_path_list)
       .def("get_best_path", &BiIGHAStar::get_best_path)
       .def("get_best_path_with_controls",

@@ -204,6 +204,29 @@ environments). An environment without a `progress()` method reports none, and `s
 It runs on the search thread. See [Environments/README.md](ighastar/src/Environments/README.md#search-progress-callback)
 for the report keys.
 
+#### Warm-starting from a saved tree
+
+A search can start from a tree saved by an earlier search from the same start, to keep searching toward the same goal
+or to search toward a new one:
+
+```python
+from ighastar.scripts.common_utils import save_search_tree
+
+planner.search(start, goal, world, 300, hysteresis, False)
+save_search_tree(planner.get_search_tree(), "tree.npz")
+planner.search(start, new_goal, world, 300, hysteresis, False, warmstart="tree.npz")
+```
+
+The saved vertices get f toward the new goal. Expanded vertices stay expanded, except those in the goal region, which
+are goal-tested. The rest, with the start, are activated at level 0, as at a level change. This bootstraps a search
+rather than resuming one: the earlier levels and best cost are not kept. The tree's root must be the start (it is
+refused otherwise). A file may also hold one control per vertex, held for the edge, and no edge states, as the Push-T
+farms save. Bi-IGHA* takes the same `warmstart` for its forward search (a tree rooted at the start) and
+`warmstart_backward` for its backward search (a tree rooted at the goal, e.g. `get_search_tree()["backward"]`). Loaded
+vertices go into the meet tables, and two loaded trees are checked against each other. Like IGHA*, Bi-IGHA* goal-tests
+the vertices it generated but did not pop when the search stops. Adaptive IGHA* orders loaded vertices by f, as it does
+trajectory-library vertices.
+
 #### Kinodynamic ESDF Terrain Queries and Viser Demo
 
 The kinodynamic environment can query terrain from either an elevation map + costmap (`map_type: elevation`, the default) or a synthetic 3D ESDF (`map_type: esdf`). The vehicle dynamics are unchanged; only the height and traversability lookups differ. ESDF support currently requires CUDA.

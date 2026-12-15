@@ -1000,6 +1000,171 @@ attach_nearmeets(Library &library, const std::shared_ptr<Node> &u,
   return out;
 }
 
+// ---- Tree warmstart (search(..., warmstart=path)) ----
+// A saved tree (np.savez of get_search_tree()'s fields: poses, parents, g, and optionally status, has_edge, edges,
+// edge_controls, time_direction, time, intermediate_times, has_times), read into plain arrays. edge_controls may also
+// be one control per vertex, held for the whole edge (the Push-T farms' files).
+struct WarmTree {
+  int64_t n = 0;
+  int steps = 0;  // ticks per edge in edges / controls / times (env->timesteps), 0 when the file has none
+  std::vector<float> poses, g, edges, controls, times, clock;
+  std::vector<int64_t> parents;
+  std::vector<int8_t> status;  // SearchTree::Status; empty: every vertex is treated as unexpanded
+  std::vector<uint8_t> has_edge, has_times;
+  std::vector<int32_t> time_direction;
+};
+
+WarmTree read_warmstart_tree(const std::string &path, int timesteps) {
+  py::gil_scoped_acquire gil;  // the search may run with the GIL released
+  py::object z = py::module_::import("numpy").attr("load")(path);
+  auto has = [&](const char *k) { return z.attr("__contains__")(k).cast<bool>(); };
+  auto arr = [&](const char *k) { return z.attr("__getitem__")(k); };
+  WarmTree t;
+  auto poses = arr("poses").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+  if (poses.ndim() != 2 || poses.shape(1) != n_dims)
+    throw std::invalid_argument("warmstart tree: poses must have shape [N, n_dims]");
+  t.n = poses.shape(0);
+  t.poses.assign(poses.data(), poses.data() + poses.size());
+  auto g = arr("g").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+  auto parents = arr("parents").cast<py::array_t<int64_t, py::array::c_style | py::array::forcecast>>();
+  if (g.size() != t.n || parents.size() != t.n)
+    throw std::invalid_argument("warmstart tree: g and parents must have one entry per vertex");
+  t.g.assign(g.data(), g.data() + t.n);
+  t.parents.assign(parents.data(), parents.data() + t.n);
+  auto bytes = [&](const char *k, auto &out) {
+    using T = typename std::decay_t<decltype(out)>::value_type;
+    if (!has(k)) return;
+    auto a = arr(k).cast<py::array_t<T, py::array::c_style | py::array::forcecast>>();
+    if (a.size() != t.n) throw std::invalid_argument(std::string("warmstart tree: ") + k + " must have N entries");
+    out.assign(a.data(), a.data() + t.n);
+  };
+  bytes("status", t.status);
+  bytes("has_edge", t.has_edge);
+  bytes("time_direction", t.time_direction);
+  bytes("time", t.clock);
+  if (has("edges") || has("edge_controls")) {
+    t.steps = timesteps;
+    if (has("edges")) {
+      auto e = arr("edges").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+      if (e.ndim() != 3 || e.shape(0) != t.n || e.shape(1) != timesteps || e.shape(2) != n_dims)
+        throw std::invalid_argument("warmstart tree: edges must have shape [N, timesteps, n_dims]");
+      t.edges.assign(e.data(), e.data() + e.size());
+    }
+    if (has("edge_controls")) {
+      auto c = arr("edge_controls").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+      if (c.ndim() == 3 && c.shape(0) == t.n && c.shape(1) == timesteps && c.shape(2) == n_cont) {
+        t.controls.assign(c.data(), c.data() + c.size());
+      } else if (c.ndim() == 2 && c.shape(0) == t.n && c.shape(1) == n_cont) {  // held for the edge
+        t.controls.resize(static_cast<size_t>(t.n) * timesteps * n_cont);
+        for (int64_t i = 0; i < t.n; ++i)
+          for (int k = 0; k < timesteps; ++k)
+            std::copy(c.data() + i * n_cont, c.data() + (i + 1) * n_cont,
+                      t.controls.begin() + (i * timesteps + k) * n_cont);
+      } else {
+        throw std::invalid_argument("warmstart tree: edge_controls must be [N, timesteps, n_cont] or [N, n_cont]");
+      }
+    }
+    if (has("intermediate_times") && has("has_times")) {
+      auto it = arr("intermediate_times").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+      if (it.ndim() != 2 || it.shape(0) != t.n || it.shape(1) != timesteps)
+        throw std::invalid_argument("warmstart tree: intermediate_times must have shape [N, timesteps]");
+      t.times.assign(it.data(), it.data() + it.size());
+      bytes("has_times", t.has_times);
+    }
+  }
+  z.attr("close")();
+  return t;
+}
+
+// Rebuild a saved tree under this search's start and goal. The saved root must be the start (its pose within 1e-4);
+// it becomes start_node. With extra_roots (a backward tree, whose goal samples are roots too), the other roots are
+// rebuilt as roots; without, a second root is refused. Every other vertex is rebuilt with f = g + h toward this goal (f_ada = f, as for library
+// vertices). Expanded vertices go to `seen` unless they are in the goal region, so the search goal-tests them; the
+// rest (open, inactive, pruned) go to `frontier`. A vertex whose hash is already placed is skipped. Returns whether
+// the start itself goes to `seen`.
+bool load_warmstart_tree(const WarmTree &t, Environment *env, const std::shared_ptr<Node> &start_node,
+                         const std::shared_ptr<Node> &goal_node, std::vector<std::shared_ptr<Node>> &seen,
+                         std::vector<std::shared_ptr<Node>> &frontier, bool extra_roots = false) {
+  auto is_start = [&](int64_t i) {
+    for (int d = 0; d < n_dims; ++d) {
+      const float a = t.poses[i * n_dims + d], b = start_node->pose[d];
+      if (!(std::fabs(a - b) <= 1e-4f * std::max(1.f, std::fabs(b))))
+        return false;
+    }
+    return true;
+  };
+  int64_t root = -1;
+  std::vector<int64_t> others;  // roots that are not the start (extra_roots)
+  std::vector<std::vector<int64_t>> children(t.n);
+  for (int64_t i = 0; i < t.n; ++i) {
+    if (t.parents[i] < 0) {
+      if (extra_roots && !(root < 0 && is_start(i))) {
+        others.push_back(i);
+        continue;
+      }
+      if (root >= 0) throw std::invalid_argument("warmstart tree has more than one root");
+      root = i;
+    } else if (t.parents[i] >= t.n) {
+      throw std::invalid_argument("warmstart tree: a parent index is outside the tree");
+    } else {
+      children[t.parents[i]].push_back(i);
+    }
+  }
+  if (root < 0) throw std::invalid_argument("warmstart tree: no root is this search's start");
+  if (!is_start(root)) {
+    std::string diff;
+    for (int d = 0; d < n_dims; ++d)
+      diff += " " + std::to_string(t.poses[root * n_dims + d]) + "/" + std::to_string(start_node->pose[d]);
+    throw std::invalid_argument("warmstart tree: its root is not this search's start (root/start:" + diff + ")");
+  }
+  auto expanded = [&](int64_t i) {
+    return !t.status.empty() && (t.status[i] == SearchTree::Expanded || t.status[i] == SearchTree::Solution);
+  };
+  igha::unordered_set<size_t> placed;
+  placed.insert(start_node->hash);
+  std::vector<std::shared_ptr<Node>> node(t.n);
+  node[root] = start_node;
+  std::vector<int64_t> order{root};
+  order.insert(order.end(), others.begin(), others.end());
+  for (size_t k = 0; k < order.size(); ++k)  // parents before children (the saved order need not be)
+    for (int64_t c : children[order[k]]) order.push_back(c);
+  std::vector<float> flip_inter(static_cast<size_t>(t.steps) * n_dims), flip_times(t.steps);
+  for (size_t k = 1; k < order.size(); ++k) {
+    const int64_t i = order[k];
+    const int td = t.time_direction.empty() ? 1 : t.time_direction[i];
+    const bool edge = t.parents[i] >= 0 && (t.has_edge.empty() || t.has_edge[i]);
+    const size_t row = static_cast<size_t>(i) * t.steps;
+    const float *inter = edge && !t.edges.empty() ? t.edges.data() + row * n_dims : nullptr;
+    const float *ctrl = edge && !t.controls.empty() ? t.controls.data() + row * n_cont : nullptr;
+    const float *times = !t.times.empty() && t.has_times[i] ? t.times.data() + row : nullptr;
+    if (td < 0) {  // the export writes a backward edge parent to vertex; the node keeps it reversed (export_search_tree)
+      for (int s = 0; s < t.steps; ++s) {
+        if (inter)
+          std::copy(inter + (t.steps - 1 - s) * n_dims, inter + (t.steps - s) * n_dims,
+                    flip_inter.begin() + s * n_dims);
+        if (times)
+          flip_times[s] = times[t.steps - 1 - s];
+      }
+      inter = inter ? flip_inter.data() : nullptr;
+      times = times ? flip_times.data() : nullptr;
+    }
+    auto v = rebuild_vertex(t.poses.data() + i * n_dims, t.g[i], 0.f, td, inter, ctrl,
+                            t.parents[i] >= 0 ? node[t.parents[i]] : nullptr, env, t.steps, times,
+                            t.clock.empty() ? 0.f : t.clock[i], !t.clock.empty());
+    v->f = v->g + env->heuristic(v->pose, goal_node->pose);
+    v->f_ada = v->f;
+    v->discover_index = 0;
+    v->expand_index = expanded(i) ? 0 : -1;  // 0: expanded before this search (the library's reused vertices too)
+    node[i] = v;
+    if (!placed.insert(v->hash).second) continue;
+    (expanded(i) && !env->reached_goal_region(v, goal_node) ? seen : frontier).push_back(v);
+  }
+  const bool start_seen = expanded(root) && !env->reached_goal_region(start_node, goal_node);
+  if (start_seen)
+    start_node->expand_index = 0;
+  return start_seen;
+}
+
 void bind_search_tree(py::module_ &m) {
   auto to_tensor = [](const auto &values, std::vector<int64_t> shape,
                       torch::ScalarType dtype) {
