@@ -11,8 +11,9 @@
    for its backward search; its post-search pass goal-tests vertices queued but not popped, as IGHA*'s does.
 7. A Solution vertex (goal-tested, not expanded) stays open; a farm file returns the whole path (edges replayed);
    the clearing objective's f is restored with the Ts each vertex remembers clearing.
-8. A file that cannot rebuild a path's edges (PUSHT_SKIP_EDGES) makes the path getters raise; of several saved
-   vertices with one hash, a goal vertex, then the cheapest, enters the search.
+8. A file that cannot rebuild a path's edges (PUSHT_SKIP_EDGES) makes the path getters raise, except where paths
+   come from vertex endpoints (simple); of several saved vertices with one hash, a goal vertex, then the cheapest,
+   enters the search.
 """
 import math
 import pathlib
@@ -399,3 +400,20 @@ def test_a_cheaper_duplicate_goal_vertex_is_kept(tmp_path):
     planner = create_planner(_cfg(expansions=1), bidirectional=False)
     assert planner.search(s.clone(), g.clone(), WORLD, 1, 40, False, warmstart=str(f))
     assert planner.get_search_tree().best_cost == pytest.approx(float(tree.best_cost), abs=1e-5)
+
+
+def test_a_simple_warm_start_returns_its_path(simple, tmp_path):
+    """The simple environment builds vertices without edge states and exports paths from their endpoints
+    (IGHASTAR_PATHS_FROM_NODES): a path through loaded vertices is returned, by IGHA* and Bi-IGHA*, not refused."""
+    goal = [300.0, 60.0]
+    ok, uni = simple(goal, 3000, False)
+    assert ok
+    full = uni.get_best_path()
+    path = tmp_path / "tree.npz"
+    save_search_tree(uni.get_search_tree(), str(path))
+    for bi in (False, True):
+        ok, warm = simple(goal, 1, bi, path)
+        assert ok
+        assert warm.get_best_path().shape[0] > 1, "bi" if bi else "uni"
+    ok, warm = simple(goal, 1, False, path)
+    np.testing.assert_allclose(warm.get_best_path().numpy(), full.numpy())  # the saved solution, end to end

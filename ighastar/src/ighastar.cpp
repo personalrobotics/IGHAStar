@@ -1357,18 +1357,21 @@ public:
 
   // A warm-started path can hold loaded vertices saved without edge states (a farm file): rebuild them here, for the
   // returned path only (IGHASTAR_REPLAY_EDGE). A vertex that cannot be rebuilt (no environment replay, or no saved
-  // control, as in a PUSHT_SKIP_EDGES file) makes this throw: the trajectory would silently miss that edge.
+  // control, as in a PUSHT_SKIP_EDGES file) makes this throw: the trajectory would silently miss that edge. An
+  // environment that exports paths from vertex endpoints (IGHASTAR_PATHS_FROM_NODES, e.g. simple) needs no edges.
   const std::vector<std::shared_ptr<Node>> &with_edges(const std::vector<std::shared_ptr<Node>> &path) {
 #ifdef IGHASTAR_REPLAY_EDGE
     for (const auto &node : path)
       IGHASTAR_REPLAY_EDGE(env, *node);
 #endif
+#ifndef IGHASTAR_PATHS_FROM_NODES
     for (const auto &node : path)
       if (node->loaded_without_edges && node->intermediate_poses == nullptr)
         throw std::runtime_error(
             "the path goes through warm-start vertices saved without edge states, and this environment cannot "
             "replay them (no saved control, e.g. a PUSHT_SKIP_EDGES file, or no IGHASTAR_REPLAY_EDGE): save the tree "
             "without PUSHT_SKIP_EDGES to get paths through it");
+#endif
     return path;
   }
 

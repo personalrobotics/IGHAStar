@@ -292,3 +292,7 @@ public:
     return controls_tensor_from_nodes(node_list);
   }
 };
+
+// Paths are exported from vertex endpoints (path_tensor_from_nodes): a vertex needs no edge states, so the planner's
+// path getters do not refuse warm-start vertices that were loaded without them.
+#define IGHASTAR_PATHS_FROM_NODES
