@@ -11,6 +11,8 @@
    for its backward search; its post-search pass goal-tests vertices queued but not popped, as IGHA*'s does.
 7. A Solution vertex (goal-tested, not expanded) stays open; a farm file returns the whole path (edges replayed);
    the clearing objective's f is restored with the Ts each vertex remembers clearing.
+8. A file that cannot rebuild a path's edges (PUSHT_SKIP_EDGES) makes the path getters raise; of several saved
+   vertices with one hash, a goal vertex, then the cheapest, enters the search.
 """
 import math
 import pathlib
@@ -340,3 +342,60 @@ def test_a_generic_rollout_tree_loads():
         np.testing.assert_allclose(fresh.get_best_path().numpy(), planner.get_best_path().numpy(), atol=1e-6)
         again = fresh.get_search_tree()
         assert again.num_nodes >= tree.num_nodes and again.edges.shape[1] == gp.ROLLOUT_T
+
+
+def _solved_file(tmp_path, skip_edges=False):
+    """A solved search's tree, saved normally or as PUSHT_SKIP_EDGES saves it (no edge states, no controls)."""
+    import os
+    s, g = _start_goal(1)
+    planner = create_planner(_cfg(expansions=600), bidirectional=False)
+    assert planner.search(s.clone(), g.clone(), WORLD, 600, 40, False)
+    if skip_edges:
+        os.environ["PUSHT_SKIP_EDGES"] = "1"
+    try:
+        tree = planner.get_search_tree()
+    finally:
+        os.environ.pop("PUSHT_SKIP_EDGES", None)
+    path = tmp_path / ("skip_edges.npz" if skip_edges else "full.npz")
+    save_search_tree(tree, str(path))
+    return path, tree
+
+
+def test_a_skip_edges_file_refuses_an_incomplete_path(tmp_path):
+    """A PUSHT_SKIP_EDGES file has no edge states and no controls, so its vertices cannot be replayed: a path through
+    them is refused with an error instead of coming back without those edges. The full file's path is returned."""
+    for skip in (False, True):
+        path, _ = _solved_file(tmp_path, skip)
+        s, g = _start_goal(1)
+        planner = create_planner(_cfg(expansions=1), bidirectional=False)
+        assert planner.search(s.clone(), g.clone(), WORLD, 1, 40, False, warmstart=str(path))
+        if skip:
+            with pytest.raises(RuntimeError, match="PUSHT_SKIP_EDGES"):
+                planner.get_best_path()
+        else:
+            assert planner.get_best_path().shape[0] > 1
+
+
+def test_a_cheaper_duplicate_goal_vertex_is_kept(tmp_path):
+    """Two saved vertices with one hash, both in the goal region: the cheaper one stands for the hash even when the
+    other is shallower, so the saved solution's cost survives the load."""
+    path, tree = _solved_file(tmp_path)
+    z = dict(np.load(path))
+    b, n = int(tree.best_index), len(z["g"])
+    root = int(np.flatnonzero(z["parents"] < 0)[0])
+    extra = {"poses": z["poses"][b], "parents": root, "g": z["g"][b] + 5.0,  # same pose, child of the root, dearer
+             "time_direction": 1, "expand_index": -1}
+    dup = {}
+    for k, v in z.items():
+        v = np.asarray(v)
+        if v.ndim >= 1 and v.shape[0] == n:
+            row = np.asarray(extra[k] if k in extra else np.zeros_like(v[b]), v.dtype)
+            dup[k] = np.concatenate([v, row[None]])
+        else:
+            dup[k] = v
+    f = tmp_path / "duplicate_goal.npz"
+    np.savez(f, **dup)
+    s, g = _start_goal(1)
+    planner = create_planner(_cfg(expansions=1), bidirectional=False)
+    assert planner.search(s.clone(), g.clone(), WORLD, 1, 40, False, warmstart=str(f))
+    assert planner.get_search_tree().best_cost == pytest.approx(float(tree.best_cost), abs=1e-5)

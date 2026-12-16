@@ -1132,8 +1132,8 @@ WarmTree read_warmstart_tree(const std::string &path, int timesteps) {
 // it becomes start_node. With extra_roots (a backward tree, whose goal samples are roots too), the other roots are
 // rebuilt as roots; without, a second root is refused. Every other vertex is rebuilt with f = g + h toward this goal (f_ada = f, as for library
 // vertices). Expanded vertices go to `seen` unless they are in the goal region, so the search goal-tests them; the
-// rest (open, inactive, pruned) go to `frontier`. A vertex whose hash is already placed is skipped. Returns whether
-// the start itself goes to `seen`.
+// rest (open, inactive, pruned) go to `frontier`. Of several vertices with one hash, one enters the queues: one in the
+// goal region if any, else the cheapest (the start keeps its own hash). Returns whether the start itself goes to `seen`.
 // shortcut: an expanded vertex stays closed toward a new goal, but an environment's successors can depend on the goal
 // (pusht_multi's select_tee builds the actions around the first T not at its goal), so a closed vertex can lack
 // successors the new search would generate. Exact toward the tree's own goal; reopen vertices whose successor set
@@ -1178,8 +1178,8 @@ bool load_warmstart_tree(const WarmTree &t, Environment *env, const std::shared_
       return t.expand_index[i] >= 0;
     return !t.status.empty() && t.status[i] == SearchTree::Expanded;
   };
-  igha::unordered_set<size_t> placed;
-  placed.insert(start_node->hash);
+  igha::unordered_map<size_t, int64_t> rep;  // hash -> the vertex that stands for it in the queues (below)
+  std::vector<char> at_goal(t.n, 0);
   std::vector<std::shared_ptr<Node>> node(t.n);
   node[root] = start_node;
   std::vector<int64_t> order{root};
@@ -1220,9 +1220,23 @@ bool load_warmstart_tree(const WarmTree &t, Environment *env, const std::shared_
     v->f_ada = v->f;
     v->discover_index = 0;
     v->expand_index = expanded(i) ? 0 : -1;  // 0: expanded before this search (the library's reused vertices too)
+    v->loaded_without_edges = t.parents[i] >= 0 && inter == nullptr;
     node[i] = v;
-    if (!placed.insert(v->hash).second) continue;
-    (expanded(i) && !env->reached_goal_region(v, goal_node) ? seen : frontier).push_back(v);
+    at_goal[i] = env->reached_goal_region(v, goal_node);
+    auto [it, fresh] = rep.try_emplace(v->hash, i);
+    if (!fresh && (at_goal[i] > at_goal[it->second] ||
+                   (at_goal[i] == at_goal[it->second] && t.g[i] < t.g[it->second])))
+      it->second = i;
+  }
+  // Every vertex is built (parents, edges and expansion state kept), but one vertex per hash enters the queues, as
+  // in a search: a vertex in the goal region first, so a saved solution is goal-tested, then the cheapest. A file
+  // can hold several vertices with one hash: process_successors keeps reused library vertices whatever their hash.
+  for (size_t k = 1; k < order.size(); ++k) {
+    const int64_t i = order[k];
+    const auto &v = node[i];
+    if (v->hash == start_node->hash || rep.at(v->hash) != i)
+      continue;
+    (expanded(i) && !at_goal[i] ? seen : frontier).push_back(v);
   }
   const bool start_seen = expanded(root) && !env->reached_goal_region(start_node, goal_node);
   if (start_seen)
