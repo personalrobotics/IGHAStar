@@ -417,3 +417,58 @@ def test_a_simple_warm_start_returns_its_path(simple, tmp_path):
         assert warm.get_best_path().shape[0] > 1, "bi" if bi else "uni"
     ok, warm = simple(goal, 1, False, path)
     np.testing.assert_allclose(warm.get_best_path().numpy(), full.numpy())  # the saved solution, end to end
+
+
+def test_bi_generic_directions_share_one_rollout_length(tmp_path):
+    """generic learns its rollout length at its first expansion (the config's timesteps is a hint). Bi-IGHA* exports
+    both halves of a path through the forward environment, so a forward tree with no edges (root only) and a backward
+    tree with 4-sample edges must make both directions use 4: a path found at load, with no expansion, keeps the
+    backward edges whole. A forward and a backward tree with different lengths are refused."""
+    sys.path.insert(0, str(REPO / "tests" / "unit"))
+    import generic_problems as gp
+
+    cfg = gp.make_configs("generic", gp.callbacks(dynamics=gp.dynamics_rollout), max_expansions=3000)
+    info = cfg["experiment_info_default"]
+    assert info["node_info"]["timesteps"] != gp.ROLLOUT_T
+    # Backward tree from the goal, grown until it covers the start (its goal test never fires).
+    grow = gp.make_configs("generic", gp.callbacks(dynamics=gp.dynamics_rollout, goal_test=gp.goal_test_never),
+                           max_expansions=3000)
+    uni = create_planner(cfg, bidirectional=False)
+    backward = type(uni)(grow, False, -1)
+    backward.search(gp.GOAL.clone(), gp.START.clone(), torch.zeros(1), 3000, info["hysteresis"], True)
+    btree = backward.get_search_tree()
+    assert btree.edges.shape[1] == gp.ROLLOUT_T
+    back = tmp_path / "backward.npz"
+    save_search_tree(btree, str(back))
+    # Forward tree with the root only, saved before any expansion: its edge length is the hint.
+    root = create_planner(cfg, bidirectional=False)
+    root.search(gp.START.clone(), gp.GOAL.clone(), torch.zeros(1), 0, info["hysteresis"], True)
+    rtree = root.get_search_tree()
+    assert rtree.num_nodes == 1 and rtree.edges.shape[1] == info["node_info"]["timesteps"]
+    fwd = tmp_path / "root.npz"
+    save_search_tree(rtree, str(fwd))
+
+    bi = create_planner(cfg, bidirectional=True)
+    assert bi.search(gp.START.clone(), gp.GOAL.clone(), torch.zeros(1), 0, info["hysteresis"], True,
+                     warmstart=str(fwd), warmstart_backward=str(back))
+    path = bi.get_best_path().numpy()
+    steps = np.linalg.norm(np.diff(path[:, :2], axis=0), axis=1)
+    # Unit-speed controls: consecutive samples are DT / ROLLOUT_T apart; an edge cut to the hint's 1 sample jumps DT.
+    assert len(path) % gp.ROLLOUT_T == 0 and np.allclose(steps, gp.DT / gp.ROLLOUT_T, atol=1e-4), \
+        "the backward edges must be exported whole (4 samples each), not cut to the hint's length"
+
+    # A forward tree with other-length edges is refused.
+    other = gp.make_configs("generic", gp.callbacks(dynamics=gp.dynamics_rollout), max_expansions=300)
+    f = create_planner(other, bidirectional=False)
+    assert gp.run_search(f, other, goal=gp.GOAL) is not None
+    ftree = f.get_search_tree()
+    z = dict(np.load(str(back)))
+    short = tmp_path / "backward_short.npz"
+    np.savez(short, **{k: (v[:, :2] if k in ("edges", "edge_controls", "intermediate_times") and v.ndim >= 2 else v)
+                       for k, v in z.items()})
+    full = tmp_path / "forward.npz"
+    save_search_tree(ftree, str(full))
+    with pytest.raises(ValueError, match="one rollout length"):
+        create_planner(cfg, bidirectional=True).search(gp.START.clone(), gp.GOAL.clone(), torch.zeros(1), 0,
+                                                        info["hysteresis"], True, warmstart=str(full),
+                                                        warmstart_backward=str(short))

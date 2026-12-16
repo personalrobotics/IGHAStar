@@ -2439,9 +2439,28 @@ public:
     backward_start->f = backward_search->env->heuristic(backward_start->pose,
                                                         backward_goal->pose);
 
+#ifdef IGHASTAR_LIBRARY_TIMESTEPS_FROM_EXPORT
+    // generic: the path getters export both halves of a path through the forward environment, so both directions
+    // must use one rollout length. A file with at least one edge carries it; a missing or root-only file only repeats
+    // the config's hint, which each direction otherwise keeps until its first expansion.
+    auto rollout = [](const tree_utils::WarmTree *w) {
+      if (w == nullptr || w->steps <= 0 || (w->edges.empty() && w->controls.empty()))
+        return 0;
+      return std::any_of(w->parents.begin(), w->parents.end(), [](int64_t p) { return p >= 0; }) ? w->steps : 0;
+    };
+    const int forward_steps = rollout(warm), backward_steps = rollout(warm_backward);
+    if (forward_steps > 0 && backward_steps > 0 && forward_steps != backward_steps)
+      throw std::invalid_argument("warmstart trees: the forward tree's edges have " + std::to_string(forward_steps) +
+                                  " samples and the backward tree's " + std::to_string(backward_steps) +
+                                  "; both directions must use one rollout length");
+#endif
     // Initialize both searches
     forward_search->initialize(forward_start, forward_goal, warm);
     backward_search->initialize(backward_start, backward_goal, warm_backward, /*extra_roots=*/true);
+#ifdef IGHASTAR_LIBRARY_TIMESTEPS_FROM_EXPORT
+    if (forward_steps > 0 || backward_steps > 0)
+      forward_search->env->timesteps = backward_search->env->timesteps = std::max(forward_steps, backward_steps);
+#endif
     // Create log files for each search thread
     std::ofstream forward_log("forward.log", std::ios::out | std::ios::trunc);
     std::ofstream backward_log("backward.log", std::ios::out | std::ios::trunc);
