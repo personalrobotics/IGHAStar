@@ -18,6 +18,30 @@
 
 namespace tree_utils {
 
+// A node's flags (NodeCleared: pusht_multi's cleared Ts, one per T), for the export and the warm-start loader.
+// Other environments' nodes have none (NodeCleared<0>).
+template <class N> struct NFlagsOf;
+template <int NF> struct NFlagsOf<NodeT<NF>> { static constexpr int value = NF; };
+template <int NF> struct Flags {
+  static void get(const NodeCleared<NF> &n, uint8_t *out) {
+    for (int k = 0; k < NF; ++k) out[k] = n.cleared[k];
+  }
+  static void add(NodeCleared<NF> &n, const uint8_t *in) {
+    for (int k = 0; k < NF; ++k) n.cleared[k] = n.cleared[k] || in[k];
+  }
+};
+template <> struct Flags<0> {
+  static void get(const NodeCleared<0> &, uint8_t *) {}
+  static void add(NodeCleared<0> &, const uint8_t *) {}
+};
+template <int NF> void get_flags(const NodeT<NF> &n, uint8_t *out) { Flags<NF>::get(n, out); }
+template <int NF> void add_flags(NodeT<NF> &n, const uint8_t *in) { Flags<NF>::add(n, in); }
+constexpr int kNodeFlags = NFlagsOf<Node>::value;
+
+// shortcut: preemptively expanded vertices are exported as open, and their cached children (cached_succ) not at all;
+// IGHA*'s post-search pass can end the best path at such a child, which the export then lacks, and a warm start
+// re-expands those parents. Preemption is for real-time inference; the farms have not used it. Export cached children
+// (with their own status) and their parents as expanded if trees from preemptive searches are ever saved or labelled.
 std::shared_ptr<SearchTree> export_search_tree(
     const igha::unordered_set<std::shared_ptr<Node>> &Seen, const OpenQueue &Q_v,
     const igha::unordered_set<std::shared_ptr<Node>> &inactive_Q_v,
@@ -88,6 +112,9 @@ std::shared_ptr<SearchTree> export_search_tree(
   tree->expand_index.resize(N);
   tree->has_edge.assign(N, 0);
   tree->has_times.assign(N, 0);
+  tree->has_controls.assign(N, 0);
+  tree->n_flags = kNodeFlags;
+  tree->cleared.assign(static_cast<size_t>(N) * kNodeFlags, 0);
   const size_t edge_n = static_cast<size_t>(N) * T;
   tree->edges.assign(edge_n * n_dims, 0.f);
   tree->edge_controls.assign(edge_n * n_cont, 0.f);
@@ -118,13 +145,15 @@ std::shared_ptr<SearchTree> export_search_tree(
                   node.intermediate_poses + (src + 1) * n_dims,
                   tree->edges.begin() + (row + static_cast<size_t>(t)) * n_dims);
       }
-      if (node.intermediate_controls) {
-        std::copy(node.intermediate_controls,
-                  node.intermediate_controls + T * n_cont,
-                  tree->edge_controls.begin() + row * n_cont);
-      }
       tree->has_edge[i] = 1;
     }
+    if (node.parent && node.intermediate_controls && T > 0) {  // also without edge states, so a re-saved warm start
+      std::copy(node.intermediate_controls,                    // can still replay its loaded vertices
+                node.intermediate_controls + T * n_cont,
+                tree->edge_controls.begin() + row * n_cont);
+      tree->has_controls[i] = 1;
+    }
+    get_flags(node, tree->cleared.data() + static_cast<size_t>(i) * kNodeFlags);
     if (node.intermediate_times && T > 0) {
       for (int t = 0; t < T; t++) {
         const int src = backward ? T - 1 - t : t;
@@ -1000,6 +1029,221 @@ attach_nearmeets(Library &library, const std::shared_ptr<Node> &u,
   return out;
 }
 
+// ---- Tree warmstart (search(..., warmstart=path)) ----
+// A saved tree (np.savez of get_search_tree()'s fields: poses, parents, g, and optionally status, has_edge, edges,
+// edge_controls, time_direction, time, intermediate_times, has_times), read into plain arrays. edge_controls may also
+// be one control per vertex, held for the whole edge (the Push-T farms' files).
+struct WarmTree {
+  int64_t n = 0;
+  int steps = 0;  // ticks per edge in edges / controls / times (env->timesteps), 0 when the file has none
+  std::vector<float> poses, g, edges, controls, times, clock;
+  std::vector<int64_t> parents;
+  std::vector<int8_t> status;  // SearchTree::Status; empty: every vertex is treated as unexpanded
+  std::vector<int32_t> expand_index;  // >= 0: expanded (a Solution vertex was goal-tested, maybe not expanded)
+  std::vector<uint8_t> has_edge, has_times, has_controls, cleared;
+  std::vector<int32_t> time_direction;
+};
+
+WarmTree read_warmstart_tree(const std::string &path, int timesteps) {
+  py::gil_scoped_acquire gil;  // the search may run with the GIL released
+  py::object z = py::module_::import("numpy").attr("load")(path);
+  auto has = [&](const char *k) { return z.attr("__contains__")(k).cast<bool>(); };
+  auto arr = [&](const char *k) { return z.attr("__getitem__")(k); };
+  WarmTree t;
+  auto poses = arr("poses").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+  if (poses.ndim() != 2 || poses.shape(1) != n_dims)
+    throw std::invalid_argument("warmstart tree: poses must have shape [N, n_dims]");
+  t.n = poses.shape(0);
+  t.poses.assign(poses.data(), poses.data() + poses.size());
+  auto g = arr("g").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+  auto parents = arr("parents").cast<py::array_t<int64_t, py::array::c_style | py::array::forcecast>>();
+  if (g.size() != t.n || parents.size() != t.n)
+    throw std::invalid_argument("warmstart tree: g and parents must have one entry per vertex");
+  t.g.assign(g.data(), g.data() + t.n);
+  t.parents.assign(parents.data(), parents.data() + t.n);
+  auto bytes = [&](const char *k, auto &out) {
+    using T = typename std::decay_t<decltype(out)>::value_type;
+    if (!has(k)) return;
+    auto a = arr(k).cast<py::array_t<T, py::array::c_style | py::array::forcecast>>();
+    if (a.size() != t.n) throw std::invalid_argument(std::string("warmstart tree: ") + k + " must have N entries");
+    out.assign(a.data(), a.data() + t.n);
+  };
+  bytes("status", t.status);
+  bytes("expand_index", t.expand_index);
+  bytes("has_edge", t.has_edge);
+  bytes("has_controls", t.has_controls);
+  if (has("cleared")) {
+    auto c = arr("cleared").cast<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>();
+    if (c.ndim() != 2 || c.shape(0) != t.n || c.shape(1) != kNodeFlags)
+      throw std::invalid_argument("warmstart tree: cleared must have shape [N, " + std::to_string(kNodeFlags) +
+                                  "] (one flag per T of this environment)");
+    t.cleared.assign(c.data(), c.data() + c.size());
+  }
+  bytes("time_direction", t.time_direction);
+  bytes("time", t.clock);
+  // An exporter with no edge states (e.g. PUSHT_SKIP_EDGES) writes zero-length buffers: treat them as absent.
+  auto present = [&](const char *k) { return has(k) && arr(k).attr("size").cast<int64_t>() > 0; };
+  if (present("edges") || present("edge_controls")) {
+    t.steps = timesteps;
+#ifdef IGHASTAR_LIBRARY_TIMESTEPS_FROM_EXPORT  // generic: env->timesteps is the config's hint until a rollout runs
+    for (const char *k : {"edges", "edge_controls"}) {
+      if (!present(k))
+        continue;
+      py::array a = arr(k);
+      if (a.ndim() == 3) {
+        t.steps = static_cast<int>(a.shape(1));
+        break;
+      }
+    }
+#endif
+    if (present("edges")) {
+      auto e = arr("edges").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+      if (e.ndim() != 3 || e.shape(0) != t.n || e.shape(1) != t.steps || e.shape(2) != n_dims)
+        throw std::invalid_argument("warmstart tree: edges must have shape [N, timesteps, n_dims]");
+      t.edges.assign(e.data(), e.data() + e.size());
+    }
+    if (present("edge_controls")) {
+      auto c = arr("edge_controls").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+      if (c.ndim() == 3 && c.shape(0) == t.n && c.shape(1) == t.steps && c.shape(2) == n_cont) {
+        t.controls.assign(c.data(), c.data() + c.size());
+      } else if (c.ndim() == 2 && c.shape(0) == t.n && c.shape(1) == n_cont) {  // held for the edge
+        t.controls.resize(static_cast<size_t>(t.n) * t.steps * n_cont);
+        for (int64_t i = 0; i < t.n; ++i)
+          for (int k = 0; k < t.steps; ++k)
+            std::copy(c.data() + i * n_cont, c.data() + (i + 1) * n_cont,
+                      t.controls.begin() + (i * t.steps + k) * n_cont);
+      } else {
+        throw std::invalid_argument("warmstart tree: edge_controls must be [N, timesteps, n_cont] or [N, n_cont]");
+      }
+    }
+    if (present("intermediate_times") && has("has_times")) {
+      auto it = arr("intermediate_times").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+      if (it.ndim() != 2 || it.shape(0) != t.n || it.shape(1) != t.steps)
+        throw std::invalid_argument("warmstart tree: intermediate_times must have shape [N, timesteps]");
+      t.times.assign(it.data(), it.data() + it.size());
+      bytes("has_times", t.has_times);
+    }
+  }
+  z.attr("close")();
+  return t;
+}
+
+// Rebuild a saved tree under this search's start and goal. The saved root must be the start (its pose within 1e-4);
+// it becomes start_node. With extra_roots (a backward tree, whose goal samples are roots too), the other roots are
+// rebuilt as roots; without, a second root is refused. Every other vertex is rebuilt with f = g + h toward this goal (f_ada = f, as for library
+// vertices). Expanded vertices go to `seen` unless they are in the goal region, so the search goal-tests them; the
+// rest (open, inactive, pruned) go to `frontier`. Of several vertices with one hash, one enters the queues: one in the
+// goal region if any, else the cheapest (the start keeps its own hash). Returns whether the start itself goes to `seen`.
+// shortcut: an expanded vertex stays closed toward a new goal, but an environment's successors can depend on the goal
+// (pusht_multi's select_tee builds the actions around the first T not at its goal), so a closed vertex can lack
+// successors the new search would generate. Exact toward the tree's own goal; reopen vertices whose successor set
+// would change (an environment hook at load) if warm starts toward new goals need completeness.
+bool load_warmstart_tree(const WarmTree &t, Environment *env, const std::shared_ptr<Node> &start_node,
+                         const std::shared_ptr<Node> &goal_node, std::vector<std::shared_ptr<Node>> &seen,
+                         std::vector<std::shared_ptr<Node>> &frontier, bool extra_roots = false) {
+  auto is_start = [&](int64_t i) {
+    for (int d = 0; d < n_dims; ++d) {
+      const float a = t.poses[i * n_dims + d], b = start_node->pose[d];
+      if (!(std::fabs(a - b) <= 1e-4f * std::max(1.f, std::fabs(b))))
+        return false;
+    }
+    return true;
+  };
+  int64_t root = -1;
+  std::vector<int64_t> others;  // roots that are not the start (extra_roots)
+  std::vector<std::vector<int64_t>> children(t.n);
+  for (int64_t i = 0; i < t.n; ++i) {
+    if (t.parents[i] < 0) {
+      if (extra_roots && !(root < 0 && is_start(i))) {
+        others.push_back(i);
+        continue;
+      }
+      if (root >= 0) throw std::invalid_argument("warmstart tree has more than one root");
+      root = i;
+    } else if (t.parents[i] >= t.n) {
+      throw std::invalid_argument("warmstart tree: a parent index is outside the tree");
+    } else {
+      children[t.parents[i]].push_back(i);
+    }
+  }
+  if (root < 0) throw std::invalid_argument("warmstart tree: no root is this search's start");
+  if (!is_start(root)) {
+    std::string diff;
+    for (int d = 0; d < n_dims; ++d)
+      diff += " " + std::to_string(t.poses[root * n_dims + d]) + "/" + std::to_string(start_node->pose[d]);
+    throw std::invalid_argument("warmstart tree: its root is not this search's start (root/start:" + diff + ")");
+  }
+  auto expanded = [&](int64_t i) {  // Solution alone means goal-tested: the search stops before Succ there
+    if (!t.expand_index.empty())
+      return t.expand_index[i] >= 0;
+    return !t.status.empty() && t.status[i] == SearchTree::Expanded;
+  };
+  igha::unordered_map<size_t, int64_t> rep;  // hash -> the vertex that stands for it in the queues (below)
+  std::vector<char> at_goal(t.n, 0);
+  std::vector<std::shared_ptr<Node>> node(t.n);
+  node[root] = start_node;
+  std::vector<int64_t> order{root};
+  order.insert(order.end(), others.begin(), others.end());
+  for (size_t k = 0; k < order.size(); ++k)  // parents before children (the saved order need not be)
+    for (int64_t c : children[order[k]]) order.push_back(c);
+  std::vector<float> flip_inter(static_cast<size_t>(t.steps) * n_dims), flip_times(t.steps);
+  for (size_t k = 1; k < order.size(); ++k) {
+    const int64_t i = order[k];
+    const int td = t.time_direction.empty() ? 1 : t.time_direction[i];
+    const bool edge = t.parents[i] >= 0 && (t.has_edge.empty() || t.has_edge[i]);
+    const size_t row = static_cast<size_t>(i) * t.steps;
+    const float *inter = edge && !t.edges.empty() ? t.edges.data() + row * n_dims : nullptr;
+    const bool held = t.has_controls.empty() ? edge : t.parents[i] >= 0 && t.has_controls[i];
+    const float *ctrl = held && !t.controls.empty() ? t.controls.data() + row * n_cont : nullptr;
+    const float *times = !t.times.empty() && t.has_times[i] ? t.times.data() + row : nullptr;
+    if (td < 0) {  // the export writes a backward edge parent to vertex; the node keeps it reversed (export_search_tree)
+      for (int s = 0; s < t.steps; ++s) {
+        if (inter)
+          std::copy(inter + (t.steps - 1 - s) * n_dims, inter + (t.steps - s) * n_dims,
+                    flip_inter.begin() + s * n_dims);
+        if (times)
+          flip_times[s] = times[t.steps - 1 - s];
+      }
+      inter = inter ? flip_inter.data() : nullptr;
+      times = times ? flip_times.data() : nullptr;
+    }
+    auto v = rebuild_vertex(t.poses.data() + i * n_dims, t.g[i], 0.f, td, inter, ctrl,
+                            t.parents[i] >= 0 ? node[t.parents[i]] : nullptr, env, t.steps, times,
+                            t.clock.empty() ? 0.f : t.clock[i], !t.clock.empty());
+    if (!t.cleared.empty())  // saved node flags: a T cleared mid-edge, which an edge-less file cannot replay; before f
+      add_flags(*v, t.cleared.data() + static_cast<size_t>(i) * kNodeFlags);
+#ifdef IGHASTAR_WARMSTART_H  // an environment whose h depends on node flags the loader restored (pusht_multi clearing)
+    v->f = v->g + IGHASTAR_WARMSTART_H(env, *v, *goal_node);
+#else
+    v->f = v->g + env->heuristic(v->pose, goal_node->pose);
+#endif
+    v->f_ada = v->f;
+    v->discover_index = 0;
+    v->expand_index = expanded(i) ? 0 : -1;  // 0: expanded before this search (the library's reused vertices too)
+    v->loaded_without_edges = t.parents[i] >= 0 && inter == nullptr;
+    node[i] = v;
+    at_goal[i] = env->reached_goal_region(v, goal_node);
+    auto [it, fresh] = rep.try_emplace(v->hash, i);
+    if (!fresh && (at_goal[i] > at_goal[it->second] ||
+                   (at_goal[i] == at_goal[it->second] && t.g[i] < t.g[it->second])))
+      it->second = i;
+  }
+  // Every vertex is built (parents, edges and expansion state kept), but one vertex per hash enters the queues, as
+  // in a search: a vertex in the goal region first, so a saved solution is goal-tested, then the cheapest. A file
+  // can hold several vertices with one hash: process_successors keeps reused library vertices whatever their hash.
+  for (size_t k = 1; k < order.size(); ++k) {
+    const int64_t i = order[k];
+    const auto &v = node[i];
+    if (v->hash == start_node->hash || rep.at(v->hash) != i)
+      continue;
+    (expanded(i) && !at_goal[i] ? seen : frontier).push_back(v);
+  }
+  const bool start_seen = expanded(root) && !env->reached_goal_region(start_node, goal_node);
+  if (start_seen)
+    start_node->expand_index = 0;
+  return start_seen;
+}
+
 void bind_search_tree(py::module_ &m) {
   auto to_tensor = [](const auto &values, std::vector<int64_t> shape,
                       torch::ScalarType dtype) {
@@ -1041,6 +1285,12 @@ void bind_search_tree(py::module_ &m) {
       })
       .def_property_readonly("levels", [to_tensor](const SearchTree &t) {
         return to_tensor(t.levels, {t.num_nodes}, torch::kInt32);
+      })
+      .def_property_readonly("has_controls", [to_tensor](const SearchTree &t) {
+        return to_tensor(t.has_controls, {t.num_nodes}, torch::kUInt8);
+      })
+      .def_property_readonly("cleared", [to_tensor](const SearchTree &t) {
+        return to_tensor(t.cleared, {t.num_nodes, t.n_flags}, torch::kUInt8);
       })
       .def_property_readonly("status", [to_tensor](const SearchTree &t) {
         return to_tensor(t.status, {t.num_nodes}, torch::kInt8);

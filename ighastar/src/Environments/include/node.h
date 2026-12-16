@@ -79,6 +79,9 @@ struct NodeT : NodeCleared<NFlags> {
   LazyIndex<hash_dims, calc_hash> index;
   std::shared_ptr<NodeT> parent;
   bool preexpanded = false;
+  // A warm-start vertex whose file had no edge states for it (tree_utils::load_warmstart_tree). The planner's path
+  // getters replay it where the environment can (IGHASTAR_REPLAY_EDGE) and refuse the path where it cannot.
+  bool loaded_without_edges = false;
   std::vector<std::shared_ptr<NodeT>> cached_succ;
   int discover_index = -1;
   int expand_index = -1;

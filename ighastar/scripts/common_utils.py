@@ -381,3 +381,16 @@ def create_planner(configs: Dict[str, Any], bidirectional: bool = False) -> Any:
     else:
         planner = kernel.IGHAStar(configs, False)
     return planner
+
+
+# The SearchTree fields a warmstart reads (search(..., warmstart=path)); the rest are kept for inspection.
+_TREE_FIELDS = ("poses", "parents", "g", "f", "f_ada", "status", "has_edge", "has_controls", "edges", "edge_controls",
+                "time_direction", "time", "intermediate_times", "has_times", "levels", "discover_index",
+                "expand_index", "cleared")
+
+
+def save_search_tree(tree: Any, path: str) -> None:
+    """Write planner.get_search_tree() to `path` (.npz), in the form search(..., warmstart=path) reads."""
+    import numpy as np
+
+    np.savez(path, **{k: getattr(tree, k).numpy() for k in _TREE_FIELDS})

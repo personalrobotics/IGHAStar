@@ -204,6 +204,37 @@ environments). An environment without a `progress()` method reports none, and `s
 It runs on the search thread. See [Environments/README.md](ighastar/src/Environments/README.md#search-progress-callback)
 for the report keys.
 
+#### Warm-starting from a saved tree
+
+A search can start from a tree saved by an earlier search from the same start, to keep searching toward the same goal
+or to search toward a new one:
+
+```python
+from ighastar.scripts.common_utils import save_search_tree
+
+# The planner's config sets save_search_tree: true (needed toward a new goal, see below).
+planner.search(start, goal, world, 300, hysteresis, False)
+save_search_tree(planner.get_search_tree(), "tree.npz")
+planner.search(start, new_goal, world, 300, hysteresis, False, warmstart="tree.npz")
+```
+
+The saved vertices get f toward the new goal. Expanded vertices stay expanded, except those in the goal region, which
+are goal-tested. An environment whose successors depend on the goal (Push-T's multi-T actions are built around a T
+not at its goal) can, toward a new goal, miss successors at those closed vertices; toward the tree's own goal
+nothing is missed. Toward a new goal, save the tree from a search whose config sets `save_search_tree: true`. By
+default the search frees the vertices it prunes, so the saved tree lacks them and their expanded parents stay closed;
+with the option they are saved and load as open vertices. (Toward the tree's own goal a pruned vertex cannot lead to
+a cheaper path, so the default is enough.) A tree saved with `PUSHT_SKIP_EDGES` has neither edge states nor controls:
+a path through its vertices cannot be rebuilt and the path getters refuse it, except in environments that export
+paths from vertex endpoints (`simple`). The rest, with the start, are activated at level 0, as at a level change. This bootstraps a search
+rather than resuming one: the earlier levels and best cost are not kept. The tree's root must be the start (it is
+refused otherwise). A file may also hold one control per vertex, held for the edge, and no edge states, as the Push-T
+farms save. Bi-IGHA* takes the same `warmstart` for its forward search (a tree rooted at the start) and
+`warmstart_backward` for its backward search (a tree rooted at the goal, e.g. `get_search_tree()["backward"]`). Loaded
+vertices go into the meet tables, and two loaded trees are checked against each other. Like IGHA*, Bi-IGHA* goal-tests
+the vertices it generated but did not pop when the search stops. Adaptive IGHA* orders loaded vertices by f, as it does
+trajectory-library vertices.
+
 #### Kinodynamic ESDF Terrain Queries and Viser Demo
 
 The kinodynamic environment can query terrain from either an elevation map + costmap (`map_type: elevation`, the default) or a synthetic 3D ESDF (`map_type: esdf`). The vehicle dynamics are unchanged; only the height and traversability lookups differ. ESDF support currently requires CUDA.
