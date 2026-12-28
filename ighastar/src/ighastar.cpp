@@ -2544,25 +2544,6 @@ public:
         &BiIGHAStar::search_worker_guarded, this, backward_search, forward_search,
         backward_start, backward_goal, forward_start, expansion_limit,
         hysteresis_threshold, false, std::ref(backward_log));
-    // Set thread affinity to ensure threads run on different CPU cores for true
-    // parallelism
-#ifdef __linux__
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(0, &cpuset); // Pin forward thread to core 0
-    pthread_setaffinity_np(forward_thread.native_handle(), sizeof(cpu_set_t),
-                           &cpuset);
-
-    CPU_ZERO(&cpuset);
-    CPU_SET(1, &cpuset); // Pin backward thread to core 1
-    pthread_setaffinity_np(backward_thread.native_handle(), sizeof(cpu_set_t),
-                           &cpuset);
-
-    if (debug) {
-      std::cout << "Thread affinity set: forward->core 0, backward->core 1"
-                << std::endl;
-    }
-#endif
 
     // Wait for both threads to complete
     {
