@@ -313,6 +313,10 @@ std::shared_ptr<Node> rebuild_vertex(const float *pose, float g, float f,
       env->division_factor, steps, env->local_controllability_radius,
       /*time_direction_=*/1, controls, times, time_in, time_is_set);
   node->time_direction = time_direction;
+  // Without a saved arrival the constructor guessed it for a forward edge. A backward edge is stored arrival first.
+  if (!time_is_set && time_direction < 0) {
+    node->time = node->intermediate_times != nullptr ? node->intermediate_times[0] : -g;
+  }
   node->f = f;
   // The library keeps no h_ada, so Adaptive IGHA* orders a replayed vertex by f, as IGHA* would.
   node->f_ada = f;
