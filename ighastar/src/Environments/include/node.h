@@ -99,7 +99,7 @@ struct NodeT : NodeCleared<NFlags> {
         const float *intermediate_times_ = nullptr, float time_in = 0.f,
         bool time_is_set = false)
       : intermediate_poses(nullptr), intermediate_times(nullptr),
-        intermediate_controls(nullptr), g(g_in), time(g_in), f(0),
+        intermediate_controls(nullptr), g(g_in), time(g_in * time_direction_), f(0),
         parent(parent_in), active(true), rank(0), level(0),
         time_direction(time_direction_) {
     for (int i = 0; i < n_dims; i++) {

@@ -1030,8 +1030,8 @@ attach_nearmeets(Library &library, const std::shared_ptr<Node> &u,
 }
 
 // ---- Tree warmstart (search(..., warmstart=path)) ----
-// A saved tree (np.savez of get_search_tree()'s fields: poses, parents, g, and optionally status, has_edge, edges,
-// edge_controls, time_direction, time, intermediate_times, has_times), read into plain arrays. edge_controls may also
+// A saved tree (np.savez of get_search_tree()'s fields: poses, parents, g, time, and optionally status, has_edge,
+// edges, edge_controls, time_direction, intermediate_times, has_times), read into plain arrays. edge_controls may also
 // be one control per vertex, held for the whole edge (the Push-T farms' files).
 struct WarmTree {
   int64_t n = 0;
@@ -1050,6 +1050,9 @@ WarmTree read_warmstart_tree(const std::string &path, int timesteps) {
   auto has = [&](const char *k) { return z.attr("__contains__")(k).cast<bool>(); };
   auto arr = [&](const char *k) { return z.attr("__getitem__")(k); };
   WarmTree t;
+  if (!has("time"))
+    throw std::invalid_argument("warmstart tree: `time` is missing. The file must hold every vertex's clock; "
+                                "save_search_tree writes it");
   auto poses = arr("poses").cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
   if (poses.ndim() != 2 || poses.shape(1) != n_dims)
     throw std::invalid_argument("warmstart tree: poses must have shape [N, n_dims]");
@@ -1209,7 +1212,7 @@ bool load_warmstart_tree(const WarmTree &t, Environment *env, const std::shared_
     }
     auto v = rebuild_vertex(t.poses.data() + i * n_dims, t.g[i], 0.f, td, inter, ctrl,
                             t.parents[i] >= 0 ? node[t.parents[i]] : nullptr, env, t.steps, times,
-                            t.clock.empty() ? 0.f : t.clock[i], !t.clock.empty());
+                            t.clock[i], true);
     if (!t.cleared.empty())  // saved node flags: a T cleared mid-edge, which an edge-less file cannot replay; before f
       add_flags(*v, t.cleared.data() + static_cast<size_t>(i) * kNodeFlags);
 #ifdef IGHASTAR_WARMSTART_H  // an environment whose h depends on node flags the loader restored (pusht_multi clearing)

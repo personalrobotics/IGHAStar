@@ -45,6 +45,19 @@ inline void trajectory_export_check_once() {
   }
 }
 
+// Bi-IGHA*: the list runs goal -> start and the goal half's clock counts from the goal.
+// Adding this to that half makes it go on where the start half ends.
+inline float goal_half_clock_shift(const std::vector<std::shared_ptr<Node>> &node_list) {
+  float shift = 0.f;
+  for (const auto &node : node_list) {
+    if (node->time_direction > 0) {
+      return shift + node->time;
+    }
+    shift = -node->time;
+  }
+  return shift;
+}
+
 // Dense edge playback. Skips the root and any node with no stored rollout.
 inline torch::Tensor path_tensor_from_edges(
     const std::vector<std::shared_ptr<Node>> &node_list, int timesteps) {
@@ -59,6 +72,7 @@ inline torch::Tensor path_tensor_from_edges(
     float g;
     float time;
   };
+  const float t_shift = goal_half_clock_shift(node_list);
   std::vector<Row> rows;
   for (const auto &node : node_list) {
     if (node->parent == nullptr || node->intermediate_poses == nullptr) {
@@ -82,6 +96,9 @@ inline torch::Tensor path_tensor_from_edges(
       s.time = node->intermediate_times != nullptr
                    ? node->intermediate_times[k]
                    : t0 + alpha * (t1 - t0);
+      if (td < 0.f) {
+        s.time += t_shift;
+      }
       rows.push_back(s);
     }
   }
@@ -147,13 +164,14 @@ inline torch::Tensor path_tensor_from_nodes(
   if (node_list.empty()) {
     return torch::zeros({0, cols}, torch::TensorOptions().dtype(torch::kFloat32));
   }
+  const float t_shift = goal_half_clock_shift(node_list);
   const int n = static_cast<int>(node_list.size());
   auto path = torch::zeros({n, cols}, torch::TensorOptions().dtype(torch::kFloat32));
   for (int i = 0; i < n; ++i) {
     for (int d = 0; d < n_dims; ++d) {
       path[i][d] = node_list[i]->pose[d];
     }
-    path[i][n_dims] = node_list[i]->time;
+    path[i][n_dims] = node_list[i]->time + (node_list[i]->time_direction < 0 ? t_shift : 0.f);
     path[i][n_dims + 1] = node_list[i]->g * node_list[i]->time_direction;
   }
   return path;
