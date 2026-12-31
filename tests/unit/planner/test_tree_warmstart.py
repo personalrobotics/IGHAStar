@@ -6,7 +6,7 @@
 3. A new goal at a vertex the saved search expanded is found at that vertex's cost: an expanded vertex in the goal
    region is goal-tested, not left closed.
 4. The Push-T farms' files (one held control per edge, no edge states) load too.
-5. A tree grown from another start is refused.
+5. A tree grown from another start is refused, and so is a file without `time`.
 6. Bi-IGHA* takes the same warmstart for its forward search, and warmstart_backward (a tree rooted at the goal)
    for its backward search; its post-search pass goal-tests vertices queued but not popped, as IGHA*'s does.
 7. A Solution vertex (goal-tested, not expanded) stays open; a farm file returns the whole path (edges replayed);
@@ -94,7 +94,8 @@ def test_a_farm_file_loads(saved, tmp_path):
     path, _ = saved
     z = dict(np.load(path))
     farm = tmp_path / "farm.npz"
-    np.savez(farm, poses=z["poses"], parents=z["parents"], g=z["g"], status=z["status"], has_edge=z["has_edge"],
+    np.savez(farm, poses=z["poses"], parents=z["parents"], g=z["g"], time=z["time"], status=z["status"],
+             has_edge=z["has_edge"],
              edge_controls=z["edge_controls"][:, 0, :])
     ok, warm = _search(300, farm)
     assert ok and warm.num_nodes > len(z["g"])
@@ -199,6 +200,14 @@ def test_a_backward_tree_from_another_goal_is_refused(simple, tmp_path):
         simple([400.0, 463.0], 10, True, None, path)
 
 
+def test_a_tree_without_time_is_refused(saved, tmp_path):
+    path, _ = saved
+    bare = tmp_path / "no_time.npz"
+    np.savez(bare, **{k: v for k, v in np.load(path).items() if k != "time"})
+    with pytest.raises(ValueError, match="`time` is missing"):
+        _search(300, bare)
+
+
 def test_a_solution_vertex_stays_open_for_a_new_goal(tmp_path):
     """A Solution vertex was goal-tested, not expanded (the search stops before Succ): loaded toward a new goal, it is
     not closed, so its successors can still be generated."""
@@ -224,7 +233,8 @@ def test_a_farm_file_returns_the_whole_path(saved, tmp_path):
     path, _ = saved
     z = dict(np.load(path))
     farm = tmp_path / "farm.npz"
-    np.savez(farm, poses=z["poses"], parents=z["parents"], g=z["g"], status=z["status"], has_edge=z["has_edge"],
+    np.savez(farm, poses=z["poses"], parents=z["parents"], g=z["g"], time=z["time"], status=z["status"],
+             has_edge=z["has_edge"],
              expand_index=z["expand_index"], edge_controls=z["edge_controls"][:, 0, :])
     results = []
     for f in (path, farm):
@@ -294,7 +304,7 @@ def test_bi_backward_goal_check_validates_start_to_vertex(simple, tmp_path):
     tree = tmp_path / "backward.npz"
     np.savez(tree, poses=np.array([[475.0, 463.0], [50.0, 150.0]], np.float32), parents=np.array([-1, 0]),
              g=np.array([0.0, 10.0], np.float32), status=np.array([EXPANDED, 2], np.int8),
-             time_direction=np.array([-1, -1], np.int32))
+             time_direction=np.array([-1, -1], np.int32), time=np.array([0.0, -10.0], np.float32))
     meet = {"solver": "geometric", "num_interpolation_points": 50, "num_perturbations": 0, "perturbation_scale": 1.0}
     assert simple([475.0, 463.0], 0, True, None, tree, near_meet_config=meet)[0]
 
@@ -305,7 +315,8 @@ def test_a_resaved_warm_start_keeps_held_controls(saved, tmp_path):
     path, _ = saved
     z = dict(np.load(path))
     farm = tmp_path / "farm.npz"
-    np.savez(farm, poses=z["poses"], parents=z["parents"], g=z["g"], status=z["status"], has_edge=z["has_edge"],
+    np.savez(farm, poses=z["poses"], parents=z["parents"], g=z["g"], time=z["time"], status=z["status"],
+             has_edge=z["has_edge"],
              expand_index=z["expand_index"], edge_controls=z["edge_controls"][:, 0, :])
     s, g = _start_goal(1)
     first = create_planner(_cfg(expansions=300), bidirectional=False)

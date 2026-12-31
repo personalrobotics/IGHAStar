@@ -48,8 +48,7 @@ def _check_vertex_path(planner):
 
 
 def test_simple_exports_vertices_with_a_rising_clock(simple, tmp_path):  # noqa: F811
-    """simple has its own export, one row per vertex. The clock must also rise after a warm start from trees that were
-    saved without clocks."""
+    """simple has its own export, one row per vertex. The clock must also rise after a warm start."""
     goal = [475.0, 463.0]
     ok, cold = simple(goal, 2400, True)
     assert ok
@@ -57,10 +56,8 @@ def test_simple_exports_vertices_with_a_rising_clock(simple, tmp_path):  # noqa:
 
     trees, files = cold.get_search_tree(), []
     for half in ("forward", "backward"):
-        saved, bare = tmp_path / f"{half}_saved.npz", tmp_path / f"{half}.npz"
-        save_search_tree(trees[half], str(saved))
-        np.savez(bare, **{k: v for k, v in np.load(saved).items() if k not in ("time", "intermediate_times", "has_times")})
-        files.append(bare)
+        files.append(tmp_path / f"{half}.npz")
+        save_search_tree(trees[half], str(files[-1]))
     ok, warm = simple(goal, 1, True, *files)
     assert ok
     _check_vertex_path(warm)

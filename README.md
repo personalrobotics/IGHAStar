@@ -228,7 +228,8 @@ a cheaper path, so the default is enough.) A tree saved with `PUSHT_SKIP_EDGES` 
 a path through its vertices cannot be rebuilt and the path getters refuse it, except in environments that export
 paths from vertex endpoints (`simple`). The rest, with the start, are activated at level 0, as at a level change. This bootstraps a search
 rather than resuming one: the earlier levels and best cost are not kept. The tree's root must be the start (it is
-refused otherwise). A file may also hold one control per vertex, held for the edge, and no edge states, as the Push-T
+refused otherwise). The file must hold every vertex's clock (`time`, which `save_search_tree` writes): a tree without it
+is refused. A file may also hold one control per vertex, held for the edge, and no edge states, as the Push-T
 farms save. Bi-IGHA* takes the same `warmstart` for its forward search (a tree rooted at the start) and
 `warmstart_backward` for its backward search (a tree rooted at the goal, e.g. `get_search_tree()["backward"]`). Loaded
 vertices go into the meet tables, and two loaded trees are checked against each other. Like IGHA*, Bi-IGHA* goal-tests
