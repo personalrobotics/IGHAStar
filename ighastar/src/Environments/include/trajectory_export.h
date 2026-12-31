@@ -59,6 +59,16 @@ inline torch::Tensor path_tensor_from_edges(
     float g;
     float time;
   };
+  // Bi-IGHA*: the list runs goal -> start and the goal half's clock counts from the goal.
+  // Shift that half so it goes on where the start half ends.
+  float t_shift = 0.f;
+  for (const auto &node : node_list) {
+    if (node->time_direction > 0) {
+      t_shift += node->time;
+      break;
+    }
+    t_shift = -node->time;
+  }
   std::vector<Row> rows;
   for (const auto &node : node_list) {
     if (node->parent == nullptr || node->intermediate_poses == nullptr) {
@@ -82,6 +92,9 @@ inline torch::Tensor path_tensor_from_edges(
       s.time = node->intermediate_times != nullptr
                    ? node->intermediate_times[k]
                    : t0 + alpha * (t1 - t0);
+      if (td < 0.f) {
+        s.time += t_shift;
+      }
       rows.push_back(s);
     }
   }
